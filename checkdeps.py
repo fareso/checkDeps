@@ -3373,6 +3373,24 @@ def python_lock_advisor(ctx: "ResolutionContext", record: ScanRecord) -> None:
         return
 
 
+MAVEN_NOT_USED = ("Maven was not used: 'mvn dependency:tree' did not produce "
+                  "this project's dependency graph, so transitive dependencies "
+                  "are missing and versions come from the raw pom.xml")
+
+
+def maven_advisor(ctx: "ResolutionContext", record: ScanRecord) -> None:
+    """
+    Say so whenever a Java project was read without Maven.
+
+    Only ``mvn dependency:tree`` sees the real graph -- parents, BOMs,
+    properties and mediation -- so a static read must never pass silently.
+    """
+    if record is None or record.native:
+        return
+    reason = " (--no-native)" if ctx.options.no_native else ""
+    record.warnings.append(MAVEN_NOT_USED + reason)
+
+
 PROFILES = [
     ResolverProfile(
         ecosystem="Maven",
@@ -3381,6 +3399,7 @@ PROFILES = [
         lockfiles=(),
         resolvers=(MavenResolver(),),
         static_parsers={"pom.xml": parse_pom_xml},
+        advisor=maven_advisor,
     ),
     ResolverProfile(
         ecosystem="Gradle",
@@ -3556,6 +3575,8 @@ def scan_named_file(path: Path, options: ScanOptions) -> ParseReport:
         return None
     sub = _run_parser(parser, path, options)
     record = ScanRecord("Other", str(path), f"static {path.name} analysis")
+    if parser is parse_pom_xml:
+        record.warnings.append(MAVEN_NOT_USED)
     _fill_counts(record, sub.dependencies)
     sub.records.append(record)
     return sub

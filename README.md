@@ -94,6 +94,7 @@ checkdeps pom.xml package.json   # scan specific files
 | `--min-severity LEVEL` | Only report at or above this level: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW` (default: `LOW`) |
 | `--skip-dev` | Ignore dev/test dependencies |
 | `--format json` | Machine-readable JSON output |
+| `--format list` | Text list of dependencies with findings at the selected severity threshold, including unresolved and skipped dependencies |
 | `--fail-on-vuln` | Exit with code 1 if any vulnerabilities are found (useful in CI) |
 | `--fail-on-unresolved` | Exit with code 1 if any dependency has no resolved version, or any requirement failed to parse |
 | `--python-version X.Y` | `python_version` used to evaluate PEP 508 markers (default: this interpreter) |

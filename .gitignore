@@ -12,3 +12,4 @@ dist/
 venv/
 
 .test-tmp-approved/
+.test-tmp-python-compat/

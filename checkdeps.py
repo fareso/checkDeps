@@ -4384,6 +4384,42 @@ def print_table_output(report: ParseReport, vuln_map: dict, min_severity: str) -
     return len(vulnerable)
 
 
+def print_list_output(report: ParseReport, vuln_map: dict,
+                      min_severity: str = "LOW") -> int:
+    """Print findings and unresolved/skipped dependencies as an untruncated list."""
+    min_order = SEVERITY_ORDER.get(min_severity.upper(), 4)
+    count = 0
+    for idx, dep in enumerate([*report.dependencies, *report.inactive]):
+        vulns = (_filter_by_severity(vuln_map.get(idx, []), min_order)
+                 if idx < len(report.dependencies) and dep.active and dep.resolved
+                 else [])
+        vulns = sorted(vulns, key=lambda v: SEVERITY_ORDER.get(v.severity, 4))
+        if dep.active and dep.resolved and not vulns:
+            continue
+        count += bool(vulns)
+        print(f"- {dep.display_name} {dep.version or '(unresolved)'} ({dep.ecosystem})")
+        print(f"  File: {dep.location}")
+        for source in dep.also_used_by:
+            print(f"  Also used by: {source}")
+        if not dep.active:
+            print(f"  Skipped by marker: {dep.marker}")
+        elif not dep.resolved:
+            print("  Vulnerability match: indeterminate (unresolved version)")
+        for vuln in vulns:
+            print(f"  - {vuln.severity}: {vuln.vuln_id}")
+            if vuln.aliases:
+                print(f"    Aliases: {', '.join(vuln.aliases)}")
+            print(f"    Summary: {vuln.summary}")
+            print(f"    Published: {vuln.published or 'Unknown'}")
+            print(f"    Next safe version: {vuln.next_safe_version or 'Unknown'}")
+    if not report.dependencies and not report.inactive:
+        print("No dependencies found to scan.")
+    for issue in report.issues:
+        print(f"- {issue.severity}: {issue.location}: {issue.message} "
+              f"(vulnerability match: {issue.vulnerability_match})")
+    return count
+
+
 def _dependency_json(dep: Dependency) -> dict:
     return {
         "package": dep.name,
@@ -4518,6 +4554,7 @@ Examples:
   checkdeps --min-severity HIGH      only show HIGH and CRITICAL
   checkdeps --skip-dev               ignore dev/test dependencies
   checkdeps --format json            machine-readable JSON output
+  checkdeps --format list            list every dependency and its findings
   checkdeps --fail-on-vuln           exit 1 if vulnerabilities found (CI)
   checkdeps --python-version 3.11 --sys-platform linux
                                      evaluate markers for that target
@@ -4560,7 +4597,7 @@ and continues with static manifest analysis.
     )
     parser.add_argument(
         "--format",
-        choices=["table", "json"],
+        choices=["table", "json", "list"],
         default="table",
         help="Output format (default: table)",
     )
@@ -4684,7 +4721,9 @@ and continues with static manifest analysis.
     )
 
     if not report.dependencies:
-        if quiet:
+        if args.format == "list":
+            print_list_output(report, {}, min_severity=args.min_severity)
+        elif quiet:
             print_json_output(report, {}, min_severity=args.min_severity)
         else:
             console.print("[yellow]No dependencies found to scan.[/yellow]")
@@ -4702,7 +4741,9 @@ and continues with static manifest analysis.
 
     vuln_map = query_osv(report.dependencies, quiet=quiet)
 
-    if quiet:
+    if args.format == "list":
+        count = print_list_output(report, vuln_map, min_severity=args.min_severity)
+    elif quiet:
         count = print_json_output(report, vuln_map, min_severity=args.min_severity)
     else:
         count = print_table_output(report, vuln_map, min_severity=args.min_severity)

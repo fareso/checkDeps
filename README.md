@@ -32,52 +32,30 @@ python --version
 
 ---
 
-### Option 1 — Global command with pipx (recommended)
+### Install with pipx
 
-[pipx](https://pipx.pypa.io) installs the tool in an isolated environment and makes `checkdeps` available as a global command.
+checkdeps is installed with [pipx](https://pipx.pypa.io), which puts it in an isolated environment and makes `checkdeps` available as a global command. This is the only supported installation method.
 
 **Install pipx** (if not already installed):
 
 ```bash
 pip install pipx
+pipx ensurepath
 ```
 
 **Install checkdeps:**
 
 ```bash
-pipx install --editable path/to/checkdeps
+pipx install --editable C:\projects\checkDeps\
 ```
+
+Because the install is editable, changes to the source in `C:\projects\checkDeps` take effect immediately — no reinstall needed.
 
 After this, `checkdeps` is available from any directory:
 
 ```bash
 checkdeps path/to/your/project
 ```
-
----
-
-### Option 2 — Run directly with pip
-
-If you prefer not to use pipx, install the dependencies and run the script directly:
-
-```bash
-cd path/to/checkdeps
-pip install -r requirements.txt
-python checkdeps.py path/to/your/project
-```
-
----
-
-### Option 3 — Global command without pipx (Windows)
-
-Create a `.cmd` wrapper in a folder on your `PATH` (e.g. `C:\Windows\System32`):
-
-```bat
-@echo off
-python C:\path\to\checkdeps\checkdeps.py %*
-```
-
-Save it as `checkdeps.cmd`. Then `checkdeps` will work from any terminal.
 
 ## Usage
 

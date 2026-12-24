@@ -1,0 +1,300 @@
+{
+ "version": "2.1.0",
+ "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
+ "runs": [
+  {
+   "tool": {
+    "driver": {
+     "fullName": "Docker Scout",
+     "informationUri": "https://docker.com/products/docker-scout",
+     "name": "docker scout",
+     "rules": [
+      {
+       "id": "CVE-2026-38753",
+       "name": "OsPackageVulnerability",
+       "shortDescription": {
+        "text": "CVE-2026-38753"
+       },
+       "helpUri": "https://scout.docker.com/v/CVE-2026-38753?s=alpine&n=busybox&ns=alpine&t=apk&osn=alpine&osv=3.24&vr=%3C1.38.0-r10",
+       "help": {
+        "text": "\n",
+        "markdown": "> \n\n|                                                                                  |\n|Package         pkg:apk/alpine/busybox@1.37.0-r35?os_name=alpine&os_version=3.24  |\n|Affected range  <1.38.0-r10                                                       |\n|Fixed version   1.38.0-r10                                                        |\n"
+       },
+       "properties": {
+        "affected_version": "<1.38.0-r10",
+        "cvssV3_severity": "UNSPECIFIED",
+        "fixed_version": "1.38.0-r10",
+        "purls": [
+         "pkg:apk/alpine/busybox@1.37.0-r35?os_name=alpine&os_version=3.24"
+        ],
+        "security-severity": "3.1",
+        "tags": [
+         "UNSPECIFIED"
+        ]
+       }
+      },
+      {
+       "id": "CVE-2026-38754",
+       "name": "OsPackageVulnerability",
+       "shortDescription": {
+        "text": "CVE-2026-38754"
+       },
+       "helpUri": "https://scout.docker.com/v/CVE-2026-38754?s=alpine&n=busybox&ns=alpine&t=apk&osn=alpine&osv=3.24&vr=%3C1.38.0-r2",
+       "help": {
+        "text": "\n",
+        "markdown": "> \n\n|                                                                                  |\n|Package         pkg:apk/alpine/busybox@1.37.0-r35?os_name=alpine&os_version=3.24  |\n|Affected range  <1.38.0-r2                                                        |\n|Fixed version   1.38.0-r2                                                         |\n"
+       },
+       "properties": {
+        "affected_version": "<1.38.0-r2",
+        "cvssV3_severity": "UNSPECIFIED",
+        "fixed_version": "1.38.0-r2",
+        "purls": [
+         "pkg:apk/alpine/busybox@1.37.0-r35?os_name=alpine&os_version=3.24"
+        ],
+        "security-severity": "3.1",
+        "tags": [
+         "UNSPECIFIED"
+        ]
+       }
+      },
+      {
+       "id": "CVE-2026-1965_1",
+       "name": "OsPackageVulnerability",
+       "shortDescription": {
+        "text": "CVE-2026-38754"
+       },
+       "helpUri": "https://scout.docker.com/v/CVE-2026-38754?s=alpine&n=busybox&ns=alpine&t=apk&osn=alpine&osv=3.24&vr=%3C1.38.0-r2",
+       "help": {
+        "text": "libcurl may reuse a connection with the wrong credentials.\n",
+        "markdown": "> \n\n|                                                                                  |\n|Package         pkg:apk/alpine/busybox@1.37.0-r35?os_name=alpine&os_version=3.24  |\n|Affected range  <1.38.0-r2                                                        |\n|Fixed version   1.38.0-r2                                                         |\n"
+       },
+       "properties": {
+        "affected_version": "<1.38.0-r2",
+        "cvssV3_severity": "HIGH",
+        "fixed_version": "8.24.0-r0",
+        "purls": [
+         "pkg:apk/alpine/curl@8.23.0-r0?os_name=alpine&os_version=3.24"
+        ],
+        "security-severity": "7.5",
+        "tags": [
+         "UNSPECIFIED"
+        ]
+       }
+      },
+      {
+       "id": "CVE-2026-1965_2",
+       "name": "OsPackageVulnerability",
+       "shortDescription": {
+        "text": "CVE-2026-38754"
+       },
+       "helpUri": "https://scout.docker.com/v/CVE-2026-38754?s=alpine&n=busybox&ns=alpine&t=apk&osn=alpine&osv=3.24&vr=%3C1.38.0-r2",
+       "help": {
+        "text": "libcurl may reuse a connection with the wrong credentials.\n",
+        "markdown": "> \n\n|                                                                                  |\n|Package         pkg:apk/alpine/busybox@1.37.0-r35?os_name=alpine&os_version=3.24  |\n|Affected range  <1.38.0-r2                                                        |\n|Fixed version   1.38.0-r2                                                         |\n"
+       },
+       "properties": {
+        "affected_version": "<1.38.0-r2",
+        "cvssV3_severity": "HIGH",
+        "fixed_version": "8.24.0-r0",
+        "purls": [
+         "pkg:apk/alpine/curl@8.23.0-r0?os_name=alpine&os_version=3.24"
+        ],
+        "security-severity": "7.5",
+        "tags": [
+         "UNSPECIFIED"
+        ]
+       }
+      }
+     ],
+     "version": "1.28.0"
+    }
+   },
+   "results": [
+    {
+     "ruleId": "CVE-2026-38753",
+     "ruleIndex": 0,
+     "kind": "fail",
+     "level": "none",
+     "message": {
+      "text": "Vulnerability    :CVE-2026-38753                                                    \nSeverity         :UNSPECIFIED                                                       \nPackage          :pkg:apk/alpine/busybox@1.37.0-r35?os_name=alpine&os_version=3.24  \nAffected range   :<1.38.0-r10                                                       \nFixed version    :1.38.0-r10                                                        \nEPSS Score       :0.001450                                                          \nEPSS Percentile  :0.037640                                                          \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/lib/apk/db/installed"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/bin/busybox"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/busybox-paths.d/busybox"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/logrotate.d/acpid"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/network/if-up.d/dad"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/securetty"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/udhcpc/udhcpc.conf"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/bin/ssl_client"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/share/udhcpc/default.script"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "ruleId": "CVE-2026-38754",
+     "ruleIndex": 1,
+     "kind": "fail",
+     "level": "none",
+     "message": {
+      "text": "Vulnerability    :CVE-2026-38754                                                    \nSeverity         :UNSPECIFIED                                                       \nPackage          :pkg:apk/alpine/busybox@1.37.0-r35?os_name=alpine&os_version=3.24  \nAffected range   :<1.38.0-r2                                                        \nFixed version    :1.38.0-r2                                                         \nEPSS Score       :0.002350                                                          \nEPSS Percentile  :0.151210                                                          \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/lib/apk/db/installed"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/bin/busybox"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/busybox-paths.d/busybox"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/logrotate.d/acpid"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/network/if-up.d/dad"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/securetty"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/udhcpc/udhcpc.conf"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/bin/ssl_client"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/share/udhcpc/default.script"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "ruleId": "CVE-2026-1965_1",
+     "ruleIndex": 2,
+     "kind": "fail",
+     "level": "none",
+     "message": {
+      "text": "Vulnerability    :CVE-2026-38754                                                    \nSeverity         :HIGH                                                       \nPackage          :pkg:apk/alpine/curl@8.23.0-r0?os_name=alpine&os_version=3.24  \nAffected range   :<8.24.0-r0                                                        \nFixed version    :8.24.0-r0                                                         \nEPSS Score       :0.002350                                                          \nEPSS Percentile  :0.151210                                                          \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/bin/curl"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "ruleId": "CVE-2026-1965_2",
+     "ruleIndex": 3,
+     "kind": "fail",
+     "level": "none",
+     "message": {
+      "text": "Vulnerability    :CVE-2026-38754                                                    \nSeverity         :HIGH                                                       \nPackage          :pkg:apk/alpine/curl@8.23.0-r0?os_name=alpine&os_version=3.24  \nAffected range   :<8.24.0-r0                                                        \nFixed version    :8.24.0-r0                                                         \nEPSS Score       :0.002350                                                          \nEPSS Percentile  :0.151210                                                          \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/lib/libcurl.so.4"
+        }
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

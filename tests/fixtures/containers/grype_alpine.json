@@ -1,0 +1,40 @@
+{
+  "matches": [
+    {
+      "vulnerability": {
+        "id": "CVE-2026-0101",
+        "dataSource": "https://security.alpinelinux.org/vuln/CVE-2026-0101",
+        "namespace": "alpine:distro:alpine:3.22",
+        "severity": "Critical",
+        "description": "curl: heap overflow in the SOCKS5 handshake.\nMore detail.",
+        "cvss": [{"version": "3.1", "metrics": {"baseScore": 9.8}}],
+        "fix": {"versions": ["8.24.0-r0"], "state": "fixed"},
+        "futureField": 1
+      },
+      "relatedVulnerabilities": [{"id": "CVE-2026-0101"}, {"id": "GHSA-aaaa-bbbb-cccc"}],
+      "artifact": {
+        "name": "curl", "version": "8.23.0-r0", "type": "apk",
+        "locations": [{"path": "/lib/apk/db/installed", "layerID": "sha256:base1"}],
+        "purl": "pkg:apk/alpine/curl@8.23.0-r0?arch=x86_64&distro=alpine-3.22.1"
+      }
+    },
+    {
+      "vulnerability": {
+        "id": "GHSA-dddd-eeee-ffff",
+        "severity": "Negligible",
+        "fix": {"versions": [], "state": "wont-fix"}
+      },
+      "artifact": {
+        "name": "golang.org/x/net", "version": "v0.30.0", "type": "go-module",
+        "locations": [{"path": "/usr/local/bin/gosu", "layerID": "sha256:base2"}],
+        "purl": "pkg:golang/golang.org/x/net@v0.30.0"
+      }
+    },
+    {
+      "vulnerability": {"id": "CVE-2026-0102", "severity": "Unknown"},
+      "artifact": {"name": "mystery", "version": "1.0", "type": "binary", "locations": []}
+    }
+  ],
+  "source": {"type": "image", "target": {"userInput": "example"}},
+  "descriptor": {"name": "grype", "version": "0.99.0", "db": {"built": "2026-12-23T01:02:03Z"}}
+}

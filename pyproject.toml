@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "checkdeps"
-version = "1.0.3"
-description = "CVE vulnerability scanner for dependency manifests"
+version = "1.1.0"
+description = "CVE vulnerability scanner for dependency manifests and container images"
 requires-python = ">=3.11"
 dependencies = [
     "packaging==23.2",
@@ -14,7 +14,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest==9.0.3"]
+test = ["pytest==9.0.3", "PyYAML==6.0.3"]
+# Only needed to read Compose files when docker compose is unavailable.
+containers = ["PyYAML==6.0.3"]
 
 [project.scripts]
 checkdeps = "checkdeps:main"

@@ -49,13 +49,41 @@ pipx ensurepath
 pipx install --editable C:\projects\checkDeps\
 ```
 
-Because the install is editable, changes to the source in `C:\projects\checkDeps` take effect immediately — no reinstall needed.
+Because the install is editable, changes to the source in `C:\projects\checkDeps` take effect immediately. Changes to `pyproject.toml` need a reinstall (see [Reinstall checkdeps](#reinstall-checkdeps)).
 
 After this, `checkdeps` is available from any directory:
 
 ```bash
 checkdeps path/to/your/project
 ```
+
+### Reinstall checkdeps
+
+Code changes take effect without a reinstall, but changes to `pyproject.toml` don't. Reinstall after the version, the dependencies or the `checkdeps` command change, for example after pulling a new release:
+
+```bash
+pipx reinstall checkdeps
+```
+
+`pipx reinstall` deletes the venv and installs again from the same source, and the install stays editable. Don't use `pipx install --force`: when pipx creates venvs with uv, it fails with "A virtual environment already exists". Check the installed version with:
+
+```bash
+pipx list --short
+```
+
+### Optional: a container scanner
+
+Only needed for container image scanning (`--containers`, see [Container images](#container-images)). checkdeps uses Trivy, Grype or Docker Scout, whichever is installed. Docker Scout comes with Docker Desktop. On Windows, Trivy and Grype can be installed with winget:
+
+```bash
+# Trivy
+winget install AquaSecurity.Trivy
+
+# Grype
+winget install Anchore.Grype
+```
+
+You need only one. If both are installed, checkdeps uses Trivy. The Grype command comes from [Grype's installation page](https://oss.anchore.com/docs/installation/grype/). Trivy's [installation page](https://trivy.dev/docs/latest/getting-started/installation/) doesn't list winget, but the `AquaSecurity.Trivy` package is in the winget repository. For other platforms, see those pages.
 
 ## Usage
 
@@ -108,6 +136,9 @@ checkdeps ./backend --verbose
 
 # CI: fail if a build tool is missing rather than scanning a partial graph
 checkdeps --require-native-resolution --fail-on-vuln
+
+# Also scan the container images the project builds and runs
+checkdeps --containers
 ```
 
 ## How it works
@@ -210,6 +241,89 @@ With `--format json`, the same facts are structured rather than prose:
 
 `--verbose` adds the resolver chosen, the executable, its version, the detected platform and package manager, the exact command run, and the tool's own log when resolution fails. Anything shaped like a credential — a URL with a password, a bearer token, a `-Dpassword=` argument — is masked before it is printed.
 
+## Container images
+
+A project that ships as containers runs far more than its dependency graph: an OS userland, a language runtime and helper binaries nobody chose. Container scanning is **opt-in** — a plain `checkdeps` never runs a Docker command.
+
+The full guide is in [docs/container-scanning.md](docs/container-scanning.md). It covers discovery rules, scanner differences, shadowed files, origins, hints, the JSON schema, exit codes, caching, troubleshooting and limitations.
+
+```bash
+# Dependencies and the images the project builds and runs
+checkdeps --containers C:\projects\myapp
+
+# Only images, only what matters, only what can be fixed today
+checkdeps --containers-only --min-severity HIGH --fixable-only
+
+# One image, with Trivy
+checkdeps --image cgr.dev/chainguard/minio:latest --scanner trivy
+
+# CI gate
+checkdeps --containers --min-severity CRITICAL --fail-on-vuln --require-container-scan --format json
+
+# Remediation research: is there a newer pull, a better tag, an end-of-life base?
+checkdeps --containers-only --check-freshness --suggest-tags --check-eol
+```
+
+### What is scanned
+
+- **Compose** — every `compose.yaml`/`docker-compose.yml` (with its override file) is read through `docker compose config`, with all profiles active by default, so services behind a profile such as `e2e` are included. Variant files (`docker-compose.sonar.yml`) are separate projects. `image:` services are scanned as pulled images; `build:` services as the built image (`image:` if set, otherwise Compose's `<project>-<service>` name). Without Docker, Compose files are read statically (needs `pip install PyYAML`), interpolating variables from the `.env` file next to them only; a reference with an unset variable is reported as unresolved, never guessed.
+- **Dockerfiles** — `FROM` lines are parsed with multi-stage awareness: global `ARG` defaults (and Compose `build.args`) are substituted, `FROM <stage>` and `FROM scratch` are not images, and `build.target` picks the shipped stage. The base of the shipped stage is covered by scanning the built image; if that image has not been built, the base is scanned instead. Bases of builder stages are listed but only scanned with `--include-build-stages`.
+- **`--image REF`** — scans exactly the images named.
+
+Nothing is built, run, pushed or recreated. Images that are not present locally are scanned from the registry where the scanner supports it; `--pull-images` allows `docker pull` instead, and is the only write operation. A built image that does not exist yet is reported as *not built* with the `docker compose build <service>` command.
+
+### Scanners
+
+checkdeps does not match distro packages itself — dpkg/apk/rpm version ordering and backported fixes are the scanner's job. It uses the first one installed, in this order, or the one named with `--scanner`:
+
+| Scanner | Where matching happens | `--offline` |
+|---|---|---|
+| [Trivy](https://trivy.dev/) | Locally, against a downloaded database. No image content leaves the machine | `--offline-scan --skip-db-update` |
+| [Grype](https://github.com/anchore/grype) | Locally, against a downloaded database. No image content leaves the machine | database updates disabled |
+| [Docker Scout](https://docs.docker.com/scout/) (bundled with Docker Desktop) | **Docker's service**: each image's package inventory (SBOM) is sent to Docker for matching. Needs `docker login` | not available |
+
+The report header names the scanner, its version and (when known) its database date, and says which of these applies. When no scanner is installed, checkdeps shows how to install one using a package manager detected on the machine, with commands taken from each tool's official installation page.
+
+### Reading the results
+
+- **Counts** per image, by severity, with fixable critical/high counts. With `--show-shadowed` and no filters they equal the scanner's own totals (`docker scout quickview`).
+- **Grouped by package** — one row per vulnerable package and version, with its origin, the number of findings, the fixed versions the scanner names, and a file location. `--verbose` lists every advisory ID.
+- **Origin** — `OS` (a distro package: newer base tag or `apk upgrade`/`apt-get upgrade`), `bundled` (a toolchain or helper the base image ships, such as the npm bundled with Node or `gosu`: remove it from the final stage or rebuild it), `app` (your application's own dependencies: bump it in the manifest; JSON marks `also_in_manifest_scan` when checkdeps' manifest scan found the same package and version). `?` means none of these could be established.
+- **Shadowed files** — a file replaced by a later layer (for example a rebuilt `gosu` copied over the base image's) still sits in the lower layer, and some scanners still report it. checkdeps detects these from the scanner's SBOM or layer data and excludes them from counts and `--fail-on-vuln`, with a one-line note per image. `--show-shadowed` lists them; JSON always includes them with `"shadowed": true`.
+- `--fixable-only` keeps only findings for which the scanner names a fixed version; `--min-severity` filters as for dependencies.
+
+### Remediation hints (opt-in)
+
+| Flag | What it reports |
+|---|---|
+| `--check-freshness` | A pulled image whose tag now points at a newer published image (compares the local digest with `docker buildx imagetools inspect`), and a Compose container running an older image ID than its local tag |
+| `--suggest-tags[=major]` | Newer tags in the same track (`1.27-alpine` → `1.28-alpine`, …, probing up to two missing tags) and a slimmer sibling variant (`-alpine` → `-alpine-slim`), each scanned for comparison. Higher major versions are listed but only scanned with `=major`. Floating tags such as `latest` are reported, not probed. Probes are capped at 10 per image and stop on a registry rate limit |
+| `--check-eol` | Base images whose product line has reached end of life, from [endoflife.date](https://endoflife.date) |
+
+Hints never change the exit code. Candidates are suggestions: compatibility is never checked.
+
+### Flags
+
+| Flag | Description |
+|---|---|
+| `--containers` | In addition to manifests, discover and scan container images |
+| `--containers-only` | Scan container images only; skip manifest resolution |
+| `--image REF` | Scan this image; repeatable; implies `--containers-only` unless `--containers` is also given |
+| `--compose-file FILE` | Use this Compose file instead of discovering them; repeatable (combined in order) |
+| `--compose-profile NAME` | Activate this profile; repeatable; `*` for all (default) |
+| `--scanner NAME` | `auto` (default), `trivy`, `grype` or `scout`. An explicit scanner that is missing is reported; there is no silent fallback |
+| `--include-build-stages` | Also scan the base images of builder stages |
+| `--fixable-only` | Report only findings with a published fix |
+| `--show-shadowed` | Also report findings in files overwritten by a later layer |
+| `--check-freshness`, `--suggest-tags[=major]`, `--check-eol` | Remediation hints (above) |
+| `--pull-images` | Allow `docker pull` of images not present locally |
+| `--image-timeout SECONDS` | Time budget for one image (default: 600) |
+| `--require-container-scan` | Exit 1 if no scanner could run or any image could not be scanned |
+
+`--min-severity`, `--fail-on-vuln`, `--format`, `--verbose`, `--offline`, `-r` and `--clear-cache` apply to images as well. `--format list` adds `[image]` and `[image-unscanned]` lines; `--format json` adds a `containers` object (scanner, per-image status, counts, findings with `origin`, `from_base_image` and `shadowed`, hints, unscanned images, and an `advisories` index from advisory ID to the images it affects).
+
+If Docker is installed but not running, checkdeps says so once, still scans the manifests, and exits 0 unless `--require-container-scan` is given.
+
 ## Python dependency parsing
 
 Python requirements are parsed with a real PEP 508 parser (`packaging.requirements.Requirement`), not a regular expression. That means:
@@ -269,6 +383,8 @@ All vulnerability data comes from the [OSV API](https://osv.dev) — free, no AP
 ## Cache
 
 Results are cached at `~/.checkDeps/cache.json` with a 2-day TTL. The cache key is `ecosystem::package::version`, so changing a version always triggers a fresh lookup.
+
+Container scan results share the file under `image::<scanner>::<scanner version>::<image ID>::<options>`. The key is the image ID, never the tag, so a rebuilt or re-pulled image is always rescanned; an unchanged image is rescanned once the TTL passes, because advisory databases change daily. Tag probes and end-of-life answers are cached with the same TTL.
 
 Expired entries are dropped whenever the cache is written. To clear it completely:
 

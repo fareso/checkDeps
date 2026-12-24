@@ -126,3 +126,79 @@ def install_on_path(monkeypatch, checkdeps_module, **tools) -> None:
     resolved = {name: str(path) for name, path in tools.items()}
     monkeypatch.setattr(checkdeps_module.shutil, "which",
                         lambda command: resolved.get(command))
+
+
+SCRIPTED_TOOL = '''\
+import json
+import sys
+import time
+from pathlib import Path
+
+me = Path(__file__)
+config = json.loads(me.with_suffix(".config.json").read_text(encoding="utf-8"))
+args = sys.argv[1:]
+
+record = me.with_suffix(".invocations.json")
+calls = json.loads(record.read_text(encoding="utf-8")) if record.exists() else []
+calls.append({"argv": args, "cwd": str(Path.cwd())})
+record.write_text(json.dumps(calls), encoding="utf-8")
+
+for rule in config["rules"]:
+    if all(token in args for token in rule.get("match", [])) and \\
+            not any(token in args for token in rule.get("unless", [])):
+        break
+else:
+    rule = config["default"]
+
+if rule.get("delay"):
+    time.sleep(rule["delay"])
+payload = rule.get("payload")
+flag = rule.get("output_flag")
+if payload is not None and flag and flag in args:
+    Path(args[args.index(flag) + 1]).write_bytes(payload.encode("utf-8"))
+sys.stdout.buffer.write(rule.get("stdout", "").encode("utf-8"))
+sys.stderr.buffer.write(rule.get("stderr", "").encode("utf-8"))
+sys.exit(rule.get("exit_code", 0))
+'''
+
+
+def install_scripted_tool(directory: Path, name: str, rules: list,
+                          default: dict | None = None) -> Path:
+    """
+    A stand-in that answers differently per subcommand.
+
+    ``rules`` are tried in order; the first whose ``match`` tokens all appear
+    in argv (and none of whose ``unless`` tokens do) decides ``stdout``,
+    ``stderr``, ``exit_code``, ``delay`` and a ``payload`` written to the path
+    following ``output_flag``.  Payloads are written as UTF-8 bytes.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    script = _implementation_path(directory, name)
+    script.write_text(SCRIPTED_TOOL, encoding="utf-8")
+    normalised = []
+    for rule in rules:
+        rule = dict(rule)
+        for key in ("payload", "stdout"):
+            if isinstance(rule.get(key), (dict, list)):
+                rule[key] = json.dumps(rule[key])
+        normalised.append(rule)
+    script.with_suffix(".config.json").write_text(json.dumps({
+        "rules": normalised,
+        "default": default or {"stderr": "fake: unexpected call", "exit_code": 97},
+    }), encoding="utf-8")
+
+    launcher = directory / name
+    if name.endswith((".cmd", ".bat")):
+        launcher.write_text(
+            "@echo off\r\n"
+            f'"{sys.executable}" "{script}" %*\r\n'
+            "exit /b %ERRORLEVEL%\r\n",
+            encoding="utf-8",
+        )
+    else:
+        launcher.write_text(
+            "#!/bin/sh\n" f'exec "{sys.executable}" "{script}" "$@"\n',
+            encoding="utf-8",
+        )
+        launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+    return launcher

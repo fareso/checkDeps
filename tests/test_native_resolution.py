@@ -210,7 +210,10 @@ def test_every_tool_can_explain_itself():
         assert tool.id == tool_id
         assert tool.display_name and tool.executables and tool.purpose
         assert tool.homepage.startswith("https://")
-        assert tool.installers or tool.generic_command
+        # Container-scanning spec section 9: where the official page documents
+        # no package-manager command, the help points to the homepage only.
+        if tool_id not in ("docker", "docker-scout"):
+            assert tool.installers or tool.generic_command
 
 
 def test_installer_keys_are_known_strategies():

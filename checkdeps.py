@@ -29,10 +29,16 @@ specifiers and environment markers are kept as separate fields, names are
 canonicalised per PEP 503 and versions are compared per PEP 440.  A version is
 only ever reported when it is actually known -- there is no fallback version.
 
+With --containers, the images a project builds and runs (Compose files,
+Dockerfiles, --image) are scanned with an installed container scanner --
+Trivy, Grype or Docker Scout -- and the findings are explained in the same
+terms: origin, reachability (overwritten layers), fix availability.
+
 Data source: OSV (https://osv.dev) -- free, no API key required.
 """
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -43,8 +49,9 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from urllib.parse import urlsplit, unquote
 
@@ -568,6 +575,53 @@ TOOLS = {
             PACMAN: "sudo pacman -S go",
             ZYPPER: "sudo zypper install go",
             APK: "sudo apk add go",
+        },
+    ),
+    # Container tooling.  Every command below was checked against the tool's
+    # official installation page; package managers those pages do not list
+    # (or list only after a multi-step repository setup) have no entry, and
+    # the help points to the homepage instead.
+    "docker": ToolDefinition(
+        id="docker",
+        display_name="Docker",
+        executables=("docker",),
+        purpose="list the images a Compose project builds and runs, and read "
+                "the local images a container scanner inspects",
+        homepage="https://docs.docker.com/get-docker/",
+    ),
+    "docker-scout": ToolDefinition(
+        id="docker-scout",
+        display_name="Docker Scout",
+        executables=("docker",),
+        purpose="find vulnerable OS packages and binaries inside container "
+                "images (it is bundled with Docker Desktop)",
+        homepage="https://docs.docker.com/scout/install/",
+    ),
+    "trivy": ToolDefinition(
+        id="trivy",
+        display_name="Trivy",
+        executables=("trivy",),
+        purpose="find vulnerable OS packages and binaries inside container "
+                "images, matched locally against a downloaded database",
+        homepage="https://trivy.dev/docs/latest/getting-started/installation/",
+        installers={
+            BREW: "brew install trivy",
+            PACMAN: "sudo pacman -S trivy",
+            ZYPPER: "sudo zypper install trivy",
+        },
+    ),
+    "grype": ToolDefinition(
+        id="grype",
+        display_name="Grype",
+        executables=("grype",),
+        purpose="find vulnerable OS packages and binaries inside container "
+                "images, matched locally against a downloaded database",
+        homepage="https://oss.anchore.com/docs/installation/grype/",
+        installers={
+            WINGET: "winget install Anchore.Grype",
+            SCOOP: "scoop install main/grype",
+            BREW: "brew tap anchore/grype && brew install grype",
+            PACMAN: "sudo pacman -S grype-bin",
         },
     ),
 }
@@ -1502,7 +1556,8 @@ def find_project_wrapper(project_dir: Path, names) -> Path | None:
 
 
 def run_tool(argv: list, cwd: Path, timeout: int,
-             environment: dict | None = None) -> tuple:
+             environment: dict | None = None,
+             encoding: str | None = None) -> tuple:
     """
     Run an external tool safely and classify anything that goes wrong.
 
@@ -1510,6 +1565,9 @@ def run_tool(argv: list, cwd: Path, timeout: int,
     or ``error_kind`` set.  Arguments are always a list -- never a shell
     string -- so paths containing spaces need no quoting and nothing the
     project controls can be interpreted as a command.
+
+    ``encoding`` defaults to the locale's; container tools pass ``"utf-8"``
+    because their output is UTF-8 whatever the Windows code page says.
     """
     child_environment = None
     if environment:
@@ -1520,6 +1578,7 @@ def run_tool(argv: list, cwd: Path, timeout: int,
             cwd=str(cwd),
             capture_output=True,
             text=True,
+            encoding=encoding,
             errors="replace",
             timeout=timeout,
             check=False,
@@ -4096,6 +4155,2236 @@ def query_osv(deps: list, quiet: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Container images
+# ---------------------------------------------------------------------------
+
+# A project that ships as containers runs far more than its dependency graph:
+# an OS userland, a language runtime and helper binaries nobody chose.  This
+# section finds the images a project builds and runs, asks an installed
+# container scanner what is vulnerable inside them, and explains the answer in
+# checkdeps' own terms.  checkdeps does not match distro packages itself --
+# dpkg/apk/rpm ordering and backported fixes are the scanner's job -- and it
+# never builds, pulls (without --pull-images), runs or pushes anything.
+
+DEFAULT_IMAGE_TIMEOUT = 600          # seconds, per image
+DOCKER_QUERY_TIMEOUT = 120           # seconds, for inspect/config/version calls
+TAG_PROBE_LIMIT = 10                 # registry probes per image (rate limits)
+
+
+class ImageRole:
+    RUNTIME = "runtime"          # pulled and run as-is
+    BUILT = "built"              # built by the project (compose build:)
+    BASE = "base"                # base of a Dockerfile's shipped stage
+    BUILD_STAGE = "build-stage"  # base of a builder stage; never shipped
+
+
+# Lower ranks win when one reference is named in several roles.
+_ROLE_RANK = {ImageRole.RUNTIME: 0, ImageRole.BUILT: 1, ImageRole.BASE: 2,
+              ImageRole.BUILD_STAGE: 3}
+
+
+class ImageStatus:
+    SCANNED = "scanned"
+    NOT_BUILT = "not_built"
+    NOT_LOCAL = "not_local"
+    SCANNER_FAILED = "scanner_failed"
+    TIMEOUT = "timeout"
+    SKIPPED = "skipped"
+
+
+@dataclass
+class ImageTarget:
+    reference: str                 # e.g. "nginx:1.30-alpine-slim", "interloop-backend-api"
+    origin: str                    # "compose" | "dockerfile" | "explicit"
+    source_file: str               # compose file or Dockerfile that named it
+    line: int | None = None
+    service: str | None = None     # compose service name
+    role: str = ImageRole.RUNTIME
+    stage: str | None = None       # Dockerfile stage name (AS ...)
+    profiles: tuple = ()           # compose profiles the service belongs to
+    built_from: str | None = None  # for role=built: the Dockerfile's final FROM
+    also_named_by: list = field(default_factory=list)
+    unresolved: str | None = None  # why the reference could not be determined
+    container_name: str | None = None
+    compose_project: str | None = None
+
+    @property
+    def describe_source(self) -> str:
+        where = self.source_file + (f":{self.line}" if self.line else "")
+        return f"{self.origin} {where}" + (f" ({self.service})" if self.service else "")
+
+
+@dataclass
+class ImageFinding:
+    image: str                    # ImageTarget.reference
+    vuln_id: str                  # canonical ID, suffix-free
+    aliases: list
+    severity: str                 # CRITICAL | HIGH | MEDIUM | LOW | UNKNOWN
+    cvss_score: float | None
+    package: str
+    package_type: str             # deb | apk | rpm | golang | npm | maven | pypi | ...
+    purl: str | None
+    installed_version: str
+    fixed_version: str | None     # None == no fix published
+    fix_state: str                # "fixed" | "not_fixed" | "wont_fix" | "unknown"
+    locations: list
+    layer: str | None
+    origin: str = "unknown"       # os-package | bundled-tool | app-dependency | unknown
+    shadowed: bool = False
+    summary: str = ""
+    published: str = ""
+    scanner: str = ""
+    from_base_image: bool | None = None
+    also_in_manifest_scan: bool = False
+
+    @property
+    def fixable(self) -> bool:
+        return self.fixed_version is not None
+
+    @property
+    def real_locations(self) -> list:
+        """Files in the image: no package-database bookkeeping, and no
+        provenance paths (remote Scout scans name the source Dockerfile)."""
+        return [loc for loc in self.locations
+                if loc.startswith("/") and not is_bookkeeping_path(loc)]
+
+    @property
+    def display_location(self) -> str:
+        real = self.real_locations
+        if real:
+            return real[0]
+        return next((loc for loc in self.locations if loc.startswith("/")), "")
+
+
+@dataclass
+class LocalImage:
+    id: str
+    repo_digests: list
+    created: str
+    layers: list                  # RootFS.Layers, oldest first
+    architecture: str = ""
+    os: str = ""
+    working_dir: str = ""
+
+
+@dataclass
+class ImageResult:
+    target: ImageTarget
+    status: str = ImageStatus.SKIPPED
+    reason: str | None = None
+    advice: str | None = None
+    local: LocalImage | None = None
+    remote: bool = False
+    findings: list = field(default_factory=list)
+    base_layers: list | None = None
+    hints: dict = field(default_factory=lambda: {
+        "freshness": None, "running_container_outdated": False,
+        "tag_candidates": [], "eol": None})
+    notes: list = field(default_factory=list)       # shown with --verbose
+    command: str | None = None
+    output: str = ""
+    cached: bool = False
+    error_kind: str | None = None
+
+
+@dataclass
+class ContainerOptions:
+    """Everything the container scan needs to know, separate from manifests."""
+
+    images: list = field(default_factory=list)
+    compose_files: list = field(default_factory=list)
+    compose_profiles: list = field(default_factory=lambda: ["*"])
+    scanner: str = "auto"
+    include_build_stages: bool = False
+    fixable_only: bool = False
+    show_shadowed: bool = False
+    check_freshness: bool = False
+    suggest_tags: str | None = None    # None | "minor" | "major"
+    check_eol: bool = False
+    pull_images: bool = False
+    image_timeout: int = DEFAULT_IMAGE_TIMEOUT
+    offline: bool = False
+    verbose: bool = False
+    recurse: bool = False
+    discover: bool = True              # look for compose files/Dockerfiles
+    min_severity: str = "LOW"
+    rerun_hint: str = "checkdeps --containers ."
+
+
+@dataclass
+class ScannerInfo:
+    id: str
+    display_name: str
+    command: ToolCommand
+    version: str | None = None
+    database_updated: str | None = None
+    first_run: bool = False
+
+
+@dataclass
+class ContainerReport:
+    scanner: ScannerInfo | None = None
+    images: list = field(default_factory=list)       # ImageResult
+    unscanned: list = field(default_factory=list)    # dicts
+    discovery: list = field(default_factory=list)    # lines for --verbose
+    warnings: list = field(default_factory=list)
+    missing_tool: MissingTool | None = None
+    engine_error: str | None = None
+    scanner_error: str | None = None
+    targets_found: int = 0
+
+    @property
+    def scanner_ran(self) -> bool:
+        return any(r.status == ImageStatus.SCANNED for r in self.images)
+
+
+# ---------------------------------------------------------------------------
+# Read-only command guard
+# ---------------------------------------------------------------------------
+
+# Every docker invocation goes through run_docker(), which refuses anything not
+# on this list.  It is the code-level form of the spec's read-only promise:
+# nothing here can build, run, push or recreate, whatever a bug elsewhere asks.
+DOCKER_READ_ONLY_COMMANDS = (
+    ("version",),
+    ("compose", "config"),
+    ("image", "inspect"),
+    ("inspect",),
+    ("history",),
+    ("buildx", "imagetools", "inspect"),
+    ("scout", "cves"),
+    ("scout", "sbom"),
+    ("scout", "version"),
+)
+# Global/compose options that take a value, so the value is not mistaken for
+# a subcommand when the argument list is classified.
+_DOCKER_VALUE_OPTIONS = {
+    "-f", "--file", "--profile", "-p", "--project-name", "--project-directory",
+    "--env-file", "--format", "--context", "-c", "--type", "--output", "-o",
+    "--platform", "--log-level", "-l", "--host", "-H", "--config",
+}
+
+
+class ContainerCommandRefused(RuntimeError):
+    """A docker command outside the read-only allow-list was requested."""
+
+
+def docker_subcommand(args: list) -> tuple:
+    """The positional words of a docker argument list, options skipped."""
+    words = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg.startswith("-"):
+            if arg in _DOCKER_VALUE_OPTIONS:
+                skip = True
+            continue
+        words.append(arg)
+    return tuple(words)
+
+
+def docker_command_allowed(args: list, allow_pull: bool = False) -> bool:
+    words = docker_subcommand(args)
+    if allow_pull and words[:1] == ("pull",):
+        return True
+    return any(words[:len(allowed)] == allowed
+               for allowed in DOCKER_READ_ONLY_COMMANDS)
+
+
+def run_docker(docker: ToolCommand, args: list, cwd: Path | None = None,
+               timeout: int = DOCKER_QUERY_TIMEOUT, allow_pull: bool = False,
+               environment: dict | None = None) -> tuple:
+    if not docker_command_allowed(args, allow_pull):
+        raise ContainerCommandRefused(
+            "refusing to run non-read-only command: docker " + " ".join(args))
+    return run_tool([*docker.argv, *args], cwd or Path.cwd(), timeout,
+                    environment=environment, encoding="utf-8")
+
+
+def find_docker() -> ToolCommand | None:
+    found = shutil.which("docker")
+    return ToolCommand([found], found, "path") if found else None
+
+
+# ---------------------------------------------------------------------------
+# Image discovery: Dockerfiles
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DockerStage:
+    index: int
+    line: int
+    image: str | None            # resolved image reference (None: scratch/stage/unresolved)
+    raw: str                     # the reference as written
+    name: str | None = None      # AS <name>
+    platform: str | None = None
+    stage_ref: int | None = None  # index of the earlier stage it builds on
+    scratch: bool = False
+    unresolved: str | None = None
+
+
+@dataclass
+class DockerfileInfo:
+    path: Path
+    stages: list = field(default_factory=list)
+    errors: list = field(default_factory=list)
+
+    def stage_index(self, target: str | None) -> int | None:
+        if not self.stages:
+            return None
+        if target:
+            for stage in self.stages:
+                if stage.name and stage.name.lower() == target.lower():
+                    return stage.index
+        return self.stages[-1].index
+
+    def shipped_chain(self, target: str | None = None) -> list:
+        """Stages the shipped stage builds on, shipped stage first."""
+        index = self.stage_index(target)
+        chain = []
+        while index is not None and index not in chain:
+            chain.append(index)
+            index = self.stages[index].stage_ref
+        return chain
+
+    def shipped_base(self, target: str | None = None) -> DockerStage | None:
+        """The external image at the bottom of the shipped stage's chain."""
+        chain = self.shipped_chain(target)
+        return self.stages[chain[-1]] if chain else None
+
+
+_DOCKERFILE_VARIABLE = re.compile(
+    r"\$\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?:(?P<op>:?[-+])(?P<word>[^}]*))?\}"
+    r"|\$(?P<bare>[A-Za-z_][A-Za-z0-9_]*)")
+
+
+def substitute_variables(text: str, values: dict) -> tuple:
+    """
+    Expand ``$VAR``, ``${VAR}``, ``${VAR:-default}`` and ``${VAR:+alt}``.
+
+    Returns ``(text, unresolved_names)``.  A variable with no value and no
+    default is left unresolved rather than replaced with a guess.
+    """
+    missing: list = []
+
+    def replace(match: re.Match) -> str:
+        name = match.group("braced") or match.group("bare")
+        op, word = match.group("op"), match.group("word")
+        value = values.get(name)
+        if op in (":-", "-"):
+            if value is None or (op == ":-" and value == ""):
+                return word or ""
+            return value
+        if op in (":+", "+"):
+            if value is None or (op == ":+" and value == ""):
+                return ""
+            return word or ""
+        if value is None:
+            missing.append(name)
+            return match.group(0)
+        return value
+
+    text = text.replace("$$", "\x00")
+    result = _DOCKERFILE_VARIABLE.sub(replace, text).replace("\x00", "$")
+    return result, missing
+
+
+def _dockerfile_logical_lines(text: str):
+    """Join continuations and drop comments, keeping the first line number."""
+    buffer: list = []
+    start = None
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue          # comments, also inside continuations
+        if not stripped and not buffer:
+            continue
+        if start is None:
+            start = number
+        if stripped.endswith("\\"):
+            buffer.append(stripped[:-1].strip())
+            continue
+        buffer.append(stripped)
+        joined = " ".join(part for part in buffer if part)
+        if joined:
+            yield start, joined
+        buffer, start = [], None
+    if buffer:
+        joined = " ".join(part for part in buffer if part)
+        if joined:
+            yield start, joined
+
+
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def parse_dockerfile(path: Path, build_args: dict | None = None) -> DockerfileInfo:
+    """
+    Parse the FROM lines of a Dockerfile, with multi-stage awareness.
+
+    Global ``ARG`` values declared before the first FROM are substituted
+    (overridden by Compose ``build.args`` for the args the file declares); an
+    ARG with no value leaves the reference unresolved.
+    """
+    info = DockerfileInfo(path)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        info.errors.append(f"could not read {path}: {exc}")
+        return info
+
+    build_args = build_args or {}
+    global_args: dict = {}
+    names: dict = {}
+    for number, line in _dockerfile_logical_lines(text):
+        instruction, _, rest = line.partition(" ")
+        instruction = instruction.upper()
+        if instruction == "ARG" and not info.stages:
+            for token in rest.split():
+                name, sep, value = token.partition("=")
+                if name in build_args and build_args[name] is not None:
+                    global_args[name] = str(build_args[name])
+                elif sep:
+                    global_args[name] = _unquote(value)
+                else:
+                    global_args.setdefault(name, None)
+            continue
+        if instruction != "FROM":
+            continue
+        tokens = rest.split()
+        platform = None
+        while tokens and tokens[0].startswith("--"):
+            flag = tokens.pop(0)
+            if flag.lower().startswith("--platform="):
+                platform = flag.split("=", 1)[1]
+        if not tokens:
+            info.errors.append(f"{path}:{number}: FROM without an image")
+            continue
+        raw = tokens[0]
+        stage_name = None
+        if len(tokens) >= 3 and tokens[1].lower() == "as":
+            stage_name = tokens[2]
+        stage = DockerStage(index=len(info.stages), line=number, image=None,
+                            raw=raw, name=stage_name, platform=platform)
+        known = {k: v for k, v in global_args.items() if v is not None}
+        resolved_ref, missing = substitute_variables(raw, known)
+        if missing:
+            stage.unresolved = ("ARG {} has no value".format(", ".join(sorted(set(missing)))))
+        elif resolved_ref.lower() == "scratch":
+            stage.scratch = True
+        elif resolved_ref.lower() in names:
+            stage.stage_ref = names[resolved_ref.lower()]
+        else:
+            stage.image = resolved_ref
+        info.stages.append(stage)
+        if stage_name:
+            names[stage_name.lower()] = stage.index
+    return info
+
+
+DOCKERFILE_NAMES = ("Dockerfile", "Containerfile")
+
+
+def is_dockerfile_name(name: str) -> bool:
+    if name.endswith(".dockerignore"):
+        return False
+    return (name in DOCKERFILE_NAMES
+            or name.startswith(("Dockerfile.", "Containerfile."))
+            or name.endswith(".Dockerfile"))
+
+
+def find_dockerfiles(directory: Path) -> list:
+    try:
+        entries = sorted(directory.iterdir())
+    except OSError:
+        return []
+    return [entry for entry in entries
+            if entry.is_file() and is_dockerfile_name(entry.name)]
+
+
+# ---------------------------------------------------------------------------
+# Image discovery: Compose
+# ---------------------------------------------------------------------------
+
+COMPOSE_PRIMARY = ("compose.yaml", "compose.yml",
+                   "docker-compose.yaml", "docker-compose.yml")
+COMPOSE_OVERRIDES = ("compose.override.yaml", "compose.override.yml",
+                     "docker-compose.override.yaml", "docker-compose.override.yml")
+_COMPOSE_VARIANT = re.compile(r"^(docker-)?compose\..+\.ya?ml$")
+
+
+def compose_projects(directory: Path) -> list:
+    """
+    The Compose projects in a directory, each a list of files read together.
+
+    The primary file goes with its override file, as ``docker compose`` reads
+    them.  Variant files (``docker-compose.sonar.yml``) are separate projects.
+    """
+    projects = []
+    primary = next((directory / n for n in COMPOSE_PRIMARY
+                    if (directory / n).is_file()), None)
+    if primary is not None:
+        files = [primary]
+        override = next((directory / n for n in COMPOSE_OVERRIDES
+                         if (directory / n).is_file()), None)
+        if override is not None:
+            files.append(override)
+        projects.append(files)
+    try:
+        entries = sorted(directory.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if (entry.is_file() and _COMPOSE_VARIANT.match(entry.name)
+                and entry.name not in COMPOSE_PRIMARY
+                and entry.name not in COMPOSE_OVERRIDES):
+            projects.append([entry])
+    return projects
+
+
+def _compose_profile_args(profiles: list) -> list:
+    args = []
+    for profile in profiles or ["*"]:
+        args += ["--profile", profile]
+    return args
+
+
+def read_compose_with_engine(docker: ToolCommand, files: list,
+                             profiles: list) -> tuple:
+    """``docker compose config`` as JSON: (data, error)."""
+    args = ["compose"]
+    for path in files:
+        args += ["-f", str(path)]
+    args += _compose_profile_args(profiles)
+    args += ["config", "--format", "json"]
+    process, error, reason = run_docker(docker, args, cwd=files[0].parent)
+    if error is not None:
+        return None, reason
+    if process.returncode != 0:
+        return None, _first_error_line(redact_secrets(process.stderr or ""),
+                                       "docker compose config failed")
+    try:
+        return json.loads(process.stdout), None
+    except ValueError:
+        return None, "docker compose config did not print JSON"
+
+
+def read_env_file(path: Path) -> dict:
+    values: dict = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return values
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        name = name.strip()
+        if name.startswith("export "):
+            name = name[len("export "):].strip()
+        values[name] = _unquote(value.strip())
+    return values
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _compose_project_name(directory: Path) -> str:
+    return re.sub(r"[^a-z0-9_-]", "", directory.name.lower()) or "default"
+
+
+def read_compose_static(files: list, profiles: list) -> tuple:
+    """
+    Read Compose files without the engine: (data, notes, error).
+
+    Interpolation uses the ``.env`` file next to the first Compose file only;
+    a reference that still contains an unset variable is reported as
+    unresolved, never guessed.
+    """
+    try:
+        import yaml  # optional: only needed when docker compose is unavailable
+    except ImportError:
+        return None, [], ("PyYAML is not installed, so Compose files cannot be "
+                          "read without docker compose (pip install PyYAML)")
+    env = read_env_file(files[0].parent / ".env")
+    merged: dict = {}
+    for path in files:
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            return None, [], f"could not read {path.name}: {exc}"
+        if isinstance(loaded, dict):
+            merged = _deep_merge(merged, loaded)
+    services = merged.get("services") or {}
+    wanted = set(profiles or ["*"])
+    data = {"name": merged.get("name") or _compose_project_name(files[0].parent),
+            "services": {}}
+    for name, service in services.items():
+        if not isinstance(service, dict):
+            continue
+        service_profiles = service.get("profiles") or []
+        if service_profiles and "*" not in wanted and not wanted & set(service_profiles):
+            continue
+        entry = dict(service)
+        missing: list = []
+        if isinstance(entry.get("image"), str):
+            entry["image"], missing = substitute_variables(entry["image"], env)
+        build = entry.get("build")
+        if isinstance(build, str):
+            build = {"context": build}
+        if isinstance(build, dict):
+            build = dict(build)
+            context = substitute_variables(str(build.get("context", ".")), env)[0]
+            build["context"] = str((files[0].parent / context).resolve())
+            build.setdefault("dockerfile", "Dockerfile")
+            entry["build"] = build
+        if missing:
+            entry["_unresolved"] = sorted(set(missing))
+        data["services"][name] = entry
+    notes = ["Compose read without the engine: variables were interpolated from "
+             f"{files[0].parent / '.env'} only"]
+    return data, notes, None
+
+
+class TargetSet:
+    """Image targets deduplicated by reference, like Dependency.also_used_by."""
+
+    def __init__(self):
+        self.by_reference: dict = {}
+        self.unresolved: list = []
+
+    def add(self, target: ImageTarget) -> ImageTarget:
+        if target.unresolved:
+            self.unresolved.append(target)
+            return target
+        existing = self.by_reference.get(target.reference)
+        if existing is None:
+            self.by_reference[target.reference] = target
+            return target
+        existing.also_named_by.append(target.describe_source)
+        if (target.origin == "explicit"
+                or _ROLE_RANK[target.role] < _ROLE_RANK[existing.role]):
+            for name in ("origin", "role", "source_file", "line", "service",
+                         "stage", "profiles", "built_from", "container_name",
+                         "compose_project"):
+                setattr(existing, name, getattr(target, name))
+        return existing
+
+    def __iter__(self):
+        return iter(self.by_reference.values())
+
+    def __len__(self):
+        return len(self.by_reference)
+
+
+@dataclass
+class DiscoveryResult:
+    targets: TargetSet = field(default_factory=TargetSet)
+    # base reference -> built reference whose scan already covers it
+    covered_bases: dict = field(default_factory=dict)
+    lines: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+
+
+def _dockerfile_targets(info: DockerfileInfo, target_stage: str | None,
+                        source: str) -> list:
+    """Targets for one Dockerfile's base images: base and build-stage roles."""
+    chain = set(info.shipped_chain(target_stage))
+    out = []
+    for stage in info.stages:
+        if stage.scratch or stage.stage_ref is not None:
+            continue
+        role = ImageRole.BASE if stage.index in chain else ImageRole.BUILD_STAGE
+        out.append(ImageTarget(
+            reference=stage.image or stage.raw, origin="dockerfile",
+            source_file=source, line=stage.line, role=role, stage=stage.name,
+            unresolved=stage.unresolved))
+    return out
+
+
+def _relative(path: Path, root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(root.resolve()))
+    except (ValueError, OSError):
+        return str(path)
+
+
+def discover_images(paths: list, options: ContainerOptions,
+                    docker: ToolCommand | None) -> DiscoveryResult:
+    result = DiscoveryResult()
+    seen_dockerfiles: set = set()
+    roots = [p for p in paths if p.is_dir()]
+
+    def add_compose(files: list, root: Path) -> None:
+        names = ", ".join(_relative(f, root) for f in files)
+        data, error = (None, "docker is not installed")
+        notes: list = []
+        if docker is not None:
+            data, error = read_compose_with_engine(docker, files,
+                                                   options.compose_profiles)
+        if data is None:
+            engine_error = error
+            data, notes, error = read_compose_static(files, options.compose_profiles)
+            if data is None:
+                result.warnings.append(f"{names}: {error}")
+                return
+            notes.insert(0, f"docker compose config unavailable ({engine_error})")
+        project = data.get("name") or _compose_project_name(files[0].parent)
+        services = data.get("services") or {}
+        built = pulled = 0
+        for service_name, service in sorted(services.items()):
+            source = _relative(files[0], root)
+            profiles = tuple(service.get("profiles") or ())
+            container = service.get("container_name") or f"{project}-{service_name}-1"
+            build = service.get("build")
+            image = service.get("image")
+            unresolved = None
+            if service.get("_unresolved"):
+                unresolved = "unset variable {} in image".format(
+                    ", ".join(service["_unresolved"]))
+            if isinstance(build, dict):
+                built += 1
+                reference = image or f"{project}-{service_name}"
+                context = Path(build.get("context") or files[0].parent)
+                dockerfile = Path(build.get("dockerfile") or "Dockerfile")
+                dockerfile_path = dockerfile if dockerfile.is_absolute() else context / dockerfile
+                built_from = None
+                if dockerfile_path.is_file():
+                    seen_dockerfiles.add(dockerfile_path.resolve())
+                    info = parse_dockerfile(dockerfile_path, build.get("args") or {})
+                    result.warnings.extend(info.errors)
+                    base = info.shipped_base(build.get("target"))
+                    if base is not None:
+                        built_from = base.image
+                    for base_target in _dockerfile_targets(
+                            info, build.get("target"), _relative(dockerfile_path, root)):
+                        if base_target.role == ImageRole.BASE and not base_target.unresolved:
+                            result.covered_bases.setdefault(base_target.reference, reference)
+                            continue
+                        result.targets.add(base_target)
+                result.targets.add(ImageTarget(
+                    reference=reference, origin="compose", source_file=source,
+                    service=service_name, role=ImageRole.BUILT, profiles=profiles,
+                    built_from=built_from, unresolved=unresolved,
+                    container_name=container, compose_project=project))
+            elif image:
+                pulled += 1
+                result.targets.add(ImageTarget(
+                    reference=image, origin="compose", source_file=source,
+                    service=service_name, role=ImageRole.RUNTIME, profiles=profiles,
+                    unresolved=unresolved, container_name=container,
+                    compose_project=project))
+        profile_text = ", ".join(options.compose_profiles or ["*"])
+        result.lines.append(f"compose: {names} (project \"{project}\", profiles: {profile_text})")
+        result.lines.append(f"  {len(services)} services -> {built + pulled} images "
+                            f"({built} built, {pulled} pulled)")
+        result.lines.extend(f"  {note}" for note in notes)
+
+    if options.compose_files:
+        files = [Path(f) for f in options.compose_files]
+        missing = [str(f) for f in files if not f.is_file()]
+        if missing:
+            result.warnings.append("compose file not found: " + ", ".join(missing))
+        else:
+            add_compose(files, files[0].parent)
+    elif options.discover:
+        for root in roots:
+            for directory in _project_dirs(root, options.recurse):
+                for files in compose_projects(directory):
+                    add_compose(files, root)
+
+    if options.discover:
+        standalone = 0
+        for root in roots:
+            for directory in _project_dirs(root, options.recurse):
+                for dockerfile in find_dockerfiles(directory):
+                    if dockerfile.resolve() in seen_dockerfiles:
+                        continue
+                    seen_dockerfiles.add(dockerfile.resolve())
+                    standalone += 1
+                    info = parse_dockerfile(dockerfile)
+                    result.warnings.extend(info.errors)
+                    for target in _dockerfile_targets(info, None,
+                                                      _relative(dockerfile, root)):
+                        result.targets.add(target)
+        total = len(seen_dockerfiles)
+        if total:
+            result.lines.append(f"dockerfiles: {total}"
+                                + (f" ({standalone} not built by Compose)" if standalone else ""))
+
+    for reference in options.images:
+        result.targets.add(ImageTarget(reference=reference, origin="explicit",
+                                       source_file="--image", role=ImageRole.RUNTIME))
+
+    build_only = sorted(t.reference for t in result.targets
+                        if t.role == ImageRole.BUILD_STAGE
+                        and t.reference not in result.covered_bases)
+    if build_only:
+        verb = "scanned" if options.include_build_stages else "not scanned"
+        result.lines.append(f"build-only bases ({verb}): " + ", ".join(build_only))
+    if result.covered_bases:
+        result.lines.append("bases covered by their built image: "
+                            + ", ".join(sorted(result.covered_bases)))
+    for target in result.targets.unresolved:
+        result.lines.append(f"unresolved image in {target.describe_source}: "
+                            f"{target.reference} ({target.unresolved})")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Local images and the engine
+# ---------------------------------------------------------------------------
+
+
+def engine_status(docker: ToolCommand) -> tuple:
+    """(running, server_version, reason)."""
+    process, error, reason = run_docker(
+        docker, ["version", "--format", "{{.Server.Version}}"], timeout=60)
+    if error is not None:
+        return False, None, reason
+    version = (process.stdout or "").strip()
+    if process.returncode != 0 or not version:
+        return False, None, ("Docker is installed but the engine is not running "
+                             "-- start Docker Desktop (or the docker service)")
+    return True, version, None
+
+
+def inspect_local_image(docker: ToolCommand, reference: str) -> LocalImage | None:
+    process, error, _ = run_docker(docker, ["image", "inspect", reference])
+    if error is not None or process.returncode != 0:
+        return None
+    try:
+        data = json.loads(process.stdout)
+        entry = data[0] if isinstance(data, list) else data
+    except (ValueError, IndexError, KeyError, TypeError):
+        return None
+    return LocalImage(
+        id=entry.get("Id") or "",
+        repo_digests=list(entry.get("RepoDigests") or []),
+        created=entry.get("Created") or "",
+        layers=list((entry.get("RootFS") or {}).get("Layers") or []),
+        architecture=entry.get("Architecture") or "",
+        os=entry.get("Os") or "",
+        working_dir=((entry.get("Config") or {}).get("WorkingDir") or ""),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scanner output normalization
+# ---------------------------------------------------------------------------
+
+
+class ScannerOutputError(ValueError):
+    """Scanner output that could not be decoded or parsed (OUTPUT_INVALID)."""
+
+
+_IMAGE_SEVERITY_ALIASES = {
+    "MODERATE": "MEDIUM", "IMPORTANT": "HIGH", "NEGLIGIBLE": "LOW",
+    "UNSPECIFIED": "UNKNOWN", "NONE": "UNKNOWN", "": "UNKNOWN",
+}
+
+
+def normalise_image_severity(raw, notes: list | None = None) -> str:
+    value = str(raw or "").strip().upper()
+    value = _IMAGE_SEVERITY_ALIASES.get(value, value)
+    if value not in SEVERITY_ORDER:
+        if notes is not None:
+            notes.append(f"unknown severity {raw!r} reported as UNKNOWN")
+        return "UNKNOWN"
+    return value
+
+
+def parse_purl(purl: str | None) -> dict:
+    """Split ``pkg:type/namespace/name@version?qualifiers#subpath``."""
+    out = {"type": "", "namespace": "", "name": "", "version": "", "qualifiers": {}}
+    if not purl or not purl.startswith("pkg:"):
+        return out
+    body = purl[4:].split("#", 1)[0]
+    body, _, query = body.partition("?")
+    if "@" in body:
+        body, _, version = body.rpartition("@")
+        out["version"] = unquote(version)
+    parts = [unquote(p) for p in body.strip("/").split("/") if p]
+    if parts:
+        out["type"] = parts[0].lower()
+    if len(parts) >= 2:
+        out["name"] = parts[-1]
+        out["namespace"] = "/".join(parts[1:-1])
+    for pair in query.split("&") if query else []:
+        key, _, value = pair.partition("=")
+        out["qualifiers"][unquote(key)] = unquote(value)
+    return out
+
+
+def purl_base(purl: str | None) -> str:
+    """A purl without qualifiers or subpath, decoded, for comparisons."""
+    if not purl:
+        return ""
+    return unquote(purl.split("#", 1)[0].split("?", 1)[0])
+
+
+def package_display_name(ptype: str, namespace: str, name: str) -> str:
+    if not namespace:
+        return name
+    if ptype in ("golang", "npm"):
+        return f"{namespace}/{name}"
+    if ptype == "maven":
+        return f"{namespace}:{name}"
+    return name
+
+
+_RULE_SUFFIX = re.compile(r"_\d+$")
+
+
+def canonical_vuln_id(rule_id: str) -> str:
+    """``CVE-2026-1965_1`` -> ``CVE-2026-1965``."""
+    return _RULE_SUFFIX.sub("", rule_id or "")
+
+
+def _no_fix(value) -> str | None:
+    text = str(value or "").strip()
+    if not text or text.lower() in ("not fixed", "none", "n/a", "unknown"):
+        return None
+    return text
+
+
+def decode_scanner_output(raw: bytes):
+    """Scanner output is UTF-8 whatever the locale says; parse strictly."""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ScannerOutputError(f"scanner output is not UTF-8: {exc}") from exc
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise ScannerOutputError(f"scanner output is not valid JSON: {exc}") from exc
+
+
+_SARIF_MESSAGE_FIELD = re.compile(r"^\s*(Package|Fixed version)\s*:\s*(.*?)\s*$",
+                                  re.MULTILINE)
+
+
+def _finding_from_purl(image: str, vuln_id: str, purl: str | None,
+                       fallback_name: str = "", fallback_version: str = "",
+                       fallback_type: str = "") -> dict:
+    parsed = parse_purl(purl)
+    ptype = parsed["type"] or fallback_type or "unknown"
+    return {
+        "image": image, "vuln_id": vuln_id, "purl": purl,
+        "package_type": ptype,
+        "package": (package_display_name(ptype, parsed["namespace"], parsed["name"])
+                    or fallback_name or "(unknown)"),
+        "installed_version": parsed["version"] or fallback_version or "",
+    }
+
+
+def parse_scout_sarif(raw: bytes, image: str = "", notes: list | None = None) -> list:
+    """Docker Scout SARIF 2.1.0 -> ImageFinding list (one per result)."""
+    notes = notes if notes is not None else []
+    doc = decode_scanner_output(raw)
+    findings = []
+    for run in (doc.get("runs") or []) if isinstance(doc, dict) else []:
+        rules = (((run.get("tool") or {}).get("driver") or {}).get("rules") or [])
+        by_id = {rule.get("id"): rule for rule in rules if isinstance(rule, dict)}
+        results = run.get("results") or []
+        covered: set = set()
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            rule_id = result.get("ruleId") or ""
+            index = result.get("ruleIndex")
+            rule = (rules[index] if isinstance(index, int) and 0 <= index < len(rules)
+                    and rules[index].get("id") == rule_id else by_id.get(rule_id, {}))
+            covered.add(rule_id)
+            message = ((result.get("message") or {}).get("text") or "")
+            message_fields = {k.lower(): v for k, v in _SARIF_MESSAGE_FIELD.findall(message)}
+            props = rule.get("properties") or {}
+            purl = message_fields.get("package") or next(iter(props.get("purls") or []), None)
+            fixed = message_fields.get("fixed version", props.get("fixed_version"))
+            locations = []
+            for loc in result.get("locations") or []:
+                uri = (((loc or {}).get("physicalLocation") or {})
+                       .get("artifactLocation") or {}).get("uri")
+                if uri and uri not in locations:
+                    locations.append(uri)
+            findings.append(_scout_finding(image, rule, rule_id, purl, fixed,
+                                           locations, notes))
+        # Rules with no result at all still name their packages.
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("id") in covered:
+                continue
+            props = rule.get("properties") or {}
+            for purl in props.get("purls") or [None]:
+                findings.append(_scout_finding(image, rule, rule.get("id") or "",
+                                               purl, props.get("fixed_version"),
+                                               [], notes))
+    return findings
+
+
+def _scout_finding(image, rule, rule_id, purl, fixed, locations, notes) -> ImageFinding:
+    props = rule.get("properties") or {}
+    severity_raw = props.get("cvssV3_severity") or next(iter(props.get("tags") or []), "")
+    try:
+        score = float(props.get("security-severity"))
+    except (TypeError, ValueError):
+        score = None
+    help_text = ((rule.get("help") or {}).get("text") or "").strip()
+    short = ((rule.get("shortDescription") or {}).get("text") or "").strip()
+    summary = help_text.splitlines()[0] if help_text else (short.splitlines()[0] if short else "")
+    vuln_id = canonical_vuln_id(rule_id)
+    if summary == vuln_id or summary == rule_id:
+        summary = ""
+    base = _finding_from_purl(image, vuln_id, purl)
+    fixed_version = _no_fix(fixed)
+    if fixed_version:
+        fix_state = "fixed"
+    elif str(fixed or "").strip().lower() == "not fixed":
+        fix_state = "not_fixed"
+    else:
+        fix_state = "unknown"
+    return ImageFinding(
+        **base, aliases=[], severity=normalise_image_severity(severity_raw, notes),
+        cvss_score=score, fixed_version=fixed_version, fix_state=fix_state,
+        locations=locations, layer=None, summary=summary, scanner="scout")
+
+
+_TRIVY_STATUS = {
+    "fixed": "fixed", "affected": "not_fixed", "fix_deferred": "not_fixed",
+    "will_not_fix": "wont_fix", "end_of_life": "wont_fix",
+}
+_TRIVY_TYPES = {
+    "gobinary": "golang", "gomod": "golang", "node-pkg": "npm", "npm": "npm",
+    "yarn": "npm", "pnpm": "npm", "jar": "maven", "pom": "maven",
+    "gradle": "maven", "python-pkg": "pypi", "pip": "pypi", "pipenv": "pypi",
+    "poetry": "pypi", "uv": "pypi", "cargo": "cargo", "rustbinary": "cargo",
+    "gemspec": "gem", "bundler": "gem", "composer": "composer", "nuget": "nuget",
+    "alpine": "apk", "wolfi": "apk", "chainguard": "apk", "debian": "deb",
+    "ubuntu": "deb", "redhat": "rpm", "centos": "rpm", "rocky": "rpm",
+    "alma": "rpm", "amazon": "rpm", "oracle": "rpm", "fedora": "rpm",
+    "suse": "rpm", "opensuse": "rpm", "photon": "rpm", "azurelinux": "rpm",
+    "cbl-mariner": "rpm",
+}
+_TRIVY_BINARY_TYPES = {"gobinary", "rustbinary"}
+
+
+def _abs_path(path: str) -> str:
+    return path if not path or path.startswith("/") else "/" + path
+
+
+def parse_trivy_json(raw: bytes, image: str = "", notes: list | None = None) -> list:
+    """Trivy ``--format json`` -> ImageFinding list."""
+    notes = notes if notes is not None else []
+    doc = decode_scanner_output(raw)
+    findings = []
+    for result in (doc.get("Results") or []) if isinstance(doc, dict) else []:
+        result_class = result.get("Class") or ""
+        result_type = (result.get("Type") or "").lower()
+        target = result.get("Target") or ""
+        for vuln in result.get("Vulnerabilities") or []:
+            if not isinstance(vuln, dict):
+                continue
+            purl = (vuln.get("PkgIdentifier") or {}).get("PURL")
+            fallback_type = _TRIVY_TYPES.get(result_type, result_type)
+            base = _finding_from_purl(
+                image, vuln.get("VulnerabilityID") or "", purl,
+                vuln.get("PkgName") or "", vuln.get("InstalledVersion") or "",
+                fallback_type)
+            if not purl:
+                base["package"] = vuln.get("PkgName") or base["package"]
+            location = vuln.get("PkgPath") or ""
+            if not location and result_class == "lang-pkgs" and (
+                    result_type in _TRIVY_BINARY_TYPES or "/" in target):
+                location = target
+            scores = []
+            for source in (vuln.get("CVSS") or {}).values():
+                if isinstance(source, dict):
+                    for key in ("V3Score", "V40Score", "V2Score"):
+                        if isinstance(source.get(key), (int, float)):
+                            scores.append(float(source[key]))
+                            break
+            status = (vuln.get("Status") or "").lower()
+            fixed = _no_fix(vuln.get("FixedVersion"))
+            findings.append(ImageFinding(
+                **base, aliases=list(vuln.get("VendorIDs") or []),
+                severity=normalise_image_severity(vuln.get("Severity"), notes),
+                cvss_score=max(scores) if scores else None,
+                fixed_version=fixed,
+                fix_state=_TRIVY_STATUS.get(status, "fixed" if fixed else "unknown"),
+                locations=[_abs_path(location)] if location else [],
+                layer=(vuln.get("Layer") or {}).get("DiffID"),
+                summary=vuln.get("Title") or "",
+                published=(vuln.get("PublishedDate") or "")[:10],
+                scanner="trivy"))
+    return findings
+
+
+_GRYPE_STATE = {"fixed": "fixed", "not-fixed": "not_fixed",
+                "wont-fix": "wont_fix", "unknown": "unknown"}
+_GRYPE_TYPES = {"go-module": "golang", "java-archive": "maven", "python": "pypi",
+                "rust-crate": "cargo", "gem": "gem", "npm": "npm", "apk": "apk",
+                "deb": "deb", "rpm": "rpm", "dotnet": "nuget", "php-composer": "composer"}
+
+
+def parse_grype_json(raw: bytes, image: str = "", notes: list | None = None) -> list:
+    """Grype ``-o json`` -> ImageFinding list."""
+    notes = notes if notes is not None else []
+    doc = decode_scanner_output(raw)
+    findings = []
+    for match in (doc.get("matches") or []) if isinstance(doc, dict) else []:
+        if not isinstance(match, dict):
+            continue
+        vuln = match.get("vulnerability") or {}
+        artifact = match.get("artifact") or {}
+        base = _finding_from_purl(
+            image, vuln.get("id") or "", artifact.get("purl") or None,
+            artifact.get("name") or "", artifact.get("version") or "",
+            _GRYPE_TYPES.get(artifact.get("type") or "", artifact.get("type") or ""))
+        if artifact.get("name") and not artifact.get("purl"):
+            base["package"] = artifact["name"]
+        fix = vuln.get("fix") or {}
+        fixed = _no_fix(next(iter(fix.get("versions") or []), None))
+        scores = [((c or {}).get("metrics") or {}).get("baseScore")
+                  for c in vuln.get("cvss") or []]
+        scores = [float(s) for s in scores if isinstance(s, (int, float))]
+        aliases = [r.get("id") for r in match.get("relatedVulnerabilities") or []
+                   if isinstance(r, dict) and r.get("id") and r.get("id") != vuln.get("id")]
+        locations, layer = [], None
+        for loc in artifact.get("locations") or []:
+            path = (loc or {}).get("path")
+            if path and path not in locations:
+                locations.append(path)
+            layer = layer or (loc or {}).get("layerID")
+        description = (vuln.get("description") or "").strip()
+        findings.append(ImageFinding(
+            **base, aliases=list(dict.fromkeys(aliases)),
+            severity=normalise_image_severity(vuln.get("severity"), notes),
+            cvss_score=max(scores) if scores else None,
+            fixed_version=fixed,
+            fix_state=_GRYPE_STATE.get((fix.get("state") or "").lower(),
+                                       "fixed" if fixed else "unknown"),
+            locations=locations, layer=layer,
+            summary=description.splitlines()[0] if description else "",
+            scanner="grype"))
+    return findings
+
+
+def grype_database_built(raw: bytes) -> str | None:
+    try:
+        doc = decode_scanner_output(raw)
+    except ScannerOutputError:
+        return None
+    db = ((doc.get("descriptor") or {}).get("db") or {}) if isinstance(doc, dict) else {}
+    return db.get("built") or (db.get("status") or {}).get("built")
+
+
+# ---------------------------------------------------------------------------
+# Post-processing: dedupe, shadowed files, attribution
+# ---------------------------------------------------------------------------
+
+# Package-database bookkeeping is where a scanner *learned* about a package,
+# not a file anyone executes.  Never chosen as the display location, and never
+# enough on its own to decide whether a finding is shadowed.
+_BOOKKEEPING_PATH = re.compile(
+    r"^/?(usr/share/doc/[^/]+/copyright|lib/apk/db/installed"
+    r"|var/lib/dpkg/(status|status\.d/.*|info/.*)"
+    r"|var/lib/rpm/.*|usr/lib/sysimage/rpm/.*)$")
+
+
+def is_bookkeeping_path(path: str) -> bool:
+    return bool(_BOOKKEEPING_PATH.match(path or ""))
+
+
+# Who should fix a finding.  One registry, so the heuristics live in one place.
+CONTAINER_ATTRIBUTION = {
+    "os_package_types": ("deb", "apk", "rpm", "alpm"),
+    # Toolchains the base image ships, which the project did not install.
+    "bundled_tool_prefixes": (
+        "/usr/local/lib/node_modules/npm/", "/usr/local/lib/node_modules/corepack/",
+        "/usr/local/lib/node_modules/yarn/", "/usr/lib/node_modules/npm/",
+        "/usr/lib/node_modules/corepack/", "/opt/yarn-", "/usr/local/go/",
+        "/opt/java/openjdk/",
+    ),
+    "system_binary_dirs": ("/usr/local/bin/", "/usr/local/sbin/", "/usr/bin/",
+                           "/usr/sbin/", "/bin/", "/sbin/"),
+    # Helper binaries images carry but applications never are.
+    "helper_binaries": ("gosu", "su-exec", "tini", "dumb-init", "pebble",
+                        "yq", "confd", "dockerize", "gomplate", "docker-gen",
+                        "supercronic", "catatonit"),
+    # Where applications conventionally live; the image's WORKDIR is added.
+    "app_prefixes": ("/app/", "/srv/", "/usr/src/app/", "/opt/app/",
+                     "/home/app/", "/workspace/", "/code/"),
+    "system_node_modules": ("/usr/local/lib/node_modules/", "/usr/lib/node_modules/"),
+}
+
+ORIGIN_SHORT = {"os-package": "OS", "bundled-tool": "bundled",
+                "app-dependency": "app", "unknown": "?"}
+
+
+def attribute_origin(finding: ImageFinding, working_dir: str = "") -> str:
+    reg = CONTAINER_ATTRIBUTION
+    if finding.package_type in reg["os_package_types"]:
+        return "os-package"
+    paths = finding.real_locations or finding.locations
+    if any(p.startswith(reg["bundled_tool_prefixes"]) for p in paths):
+        return "bundled-tool"
+    for path in paths:
+        directory, _, name = path.rpartition("/")
+        if (directory + "/").startswith(reg["system_binary_dirs"]) and \
+                (directory + "/") in reg["system_binary_dirs"] and \
+                name in reg["helper_binaries"]:
+            return "bundled-tool"
+    app_prefixes = reg["app_prefixes"]
+    if working_dir and working_dir not in ("/", ""):
+        app_prefixes = app_prefixes + (working_dir.rstrip("/") + "/",)
+    if any(p.startswith(app_prefixes) for p in paths):
+        return "app-dependency"
+    if any("/node_modules/" in p and not p.startswith(reg["system_node_modules"])
+           for p in paths):
+        return "app-dependency"
+    if finding.from_base_image is True and paths:
+        return "bundled-tool"
+    if finding.from_base_image is False and paths:
+        return "app-dependency"
+    return "unknown"
+
+
+def dedupe_image_findings(findings: list) -> list:
+    """One finding per (vuln_id, package, installed_version), locations merged."""
+    merged: dict = {}
+    for finding in findings:
+        key = (finding.vuln_id, finding.package, finding.installed_version)
+        existing = merged.get(key)
+        if existing is None:
+            finding.locations = list(dict.fromkeys(finding.locations))
+            merged[key] = finding
+            continue
+        for loc in finding.locations:
+            if loc not in existing.locations:
+                existing.locations.append(loc)
+        for alias in finding.aliases:
+            if alias not in existing.aliases:
+                existing.aliases.append(alias)
+        if SEVERITY_ORDER.get(finding.severity, 4) < SEVERITY_ORDER.get(existing.severity, 4):
+            existing.severity = finding.severity
+        if existing.cvss_score is None:
+            existing.cvss_score = finding.cvss_score
+        if existing.fixed_version is None and finding.fixed_version is not None:
+            existing.fixed_version, existing.fix_state = finding.fixed_version, finding.fix_state
+        existing.layer = existing.layer or finding.layer
+        existing.summary = existing.summary or finding.summary
+    return list(merged.values())
+
+
+@dataclass
+class SbomIndex:
+    """What a scanner SBOM says about which layer wrote which file."""
+
+    layer_of: dict = field(default_factory=dict)        # (purl_base, path) -> diff_id
+    shadowed: set = field(default_factory=set)          # (purl_base, path)
+    layer_by_purl: dict = field(default_factory=dict)   # purl_base -> diff_id
+
+
+def index_scout_sbom(raw: bytes) -> SbomIndex:
+    """
+    Index ``docker scout sbom --format json``.
+
+    Each artifact location carries the layer ordinal that provides it.  When
+    one path is provided by several packages, everything below the newest
+    layer writing that path has been overwritten and cannot run.
+    """
+    doc = decode_scanner_output(raw)
+    index = SbomIndex()
+    entries = []
+    for artifact in (doc.get("artifacts") or []) if isinstance(doc, dict) else []:
+        base = purl_base(artifact.get("purl"))
+        for loc in artifact.get("locations") or []:
+            path = (loc or {}).get("path")
+            if not path:
+                continue
+            ordinal = loc.get("ordinal")
+            entries.append((base, path, ordinal if isinstance(ordinal, int) else None,
+                            loc.get("digest"), loc.get("diff_id")))
+            if loc.get("diff_id"):
+                index.layer_of.setdefault((base, path), loc["diff_id"])
+                index.layer_by_purl.setdefault(base, loc["diff_id"])
+    newest: dict = {}
+    for base, path, ordinal, digest, _ in entries:
+        if ordinal is None or is_bookkeeping_path(path):
+            continue
+        if path not in newest or ordinal > newest[path][0]:
+            newest[path] = (ordinal, digest, base)
+    for base, path, ordinal, digest, _ in entries:
+        top = newest.get(path)
+        if top is None or ordinal is None:
+            continue
+        if ordinal < top[0] and (top[1] != digest or top[2] != base):
+            index.shadowed.add((base, path))
+    return index
+
+
+def apply_sbom_index(findings: list, index: SbomIndex) -> None:
+    for finding in findings:
+        base = purl_base(finding.purl)
+        real = finding.real_locations
+        if finding.layer is None:
+            for path in real + finding.locations:
+                if (base, path) in index.layer_of:
+                    finding.layer = index.layer_of[(base, path)]
+                    break
+            else:
+                finding.layer = index.layer_by_purl.get(base)
+        if real and all((base, path) in index.shadowed for path in real):
+            finding.shadowed = True
+
+
+def apply_layer_shadowing(findings: list, layers: list) -> None:
+    """
+    Shadowing from layer-aware findings (Trivy, Grype): a path some later
+    layer provides again, with a different package version, is overwritten.
+    """
+    if not layers:
+        return
+    order = {layer: i for i, layer in enumerate(layers)}
+    newest: dict = {}
+    for finding in findings:
+        rank = order.get(finding.layer)
+        if rank is None:
+            continue
+        for path in finding.real_locations:
+            identity = (finding.package, finding.installed_version)
+            if path not in newest or rank > newest[path][0]:
+                newest[path] = (rank, identity)
+    for finding in findings:
+        rank = order.get(finding.layer)
+        real = finding.real_locations
+        if rank is None or not real:
+            continue
+        identity = (finding.package, finding.installed_version)
+        if all(path in newest and newest[path][0] > rank and newest[path][1] != identity
+               for path in real):
+            finding.shadowed = True
+
+
+def _manifest_index(report: "ParseReport | None") -> set:
+    known: set = set()
+    if report is None:
+        return known
+    for dep in report.dependencies:
+        if dep.version:
+            known.add((dep.name.lower(), dep.version))
+            known.add((canonicalize_name(dep.name), dep.version))
+    return known
+
+
+def postprocess_findings(result: ImageResult, report: "ParseReport | None") -> None:
+    known = _manifest_index(report)
+    base_layers = set(result.base_layers) if result.base_layers else None
+    working_dir = result.local.working_dir if result.local else ""
+    for finding in result.findings:
+        if base_layers is not None and finding.layer:
+            finding.from_base_image = finding.layer in base_layers
+        finding.origin = attribute_origin(finding, working_dir)
+        if finding.origin == "app-dependency" and known:
+            names = {finding.package.lower(), canonicalize_name(finding.package)}
+            finding.also_in_manifest_scan = any(
+                (name, finding.installed_version) in known for name in names)
+
+
+def visible_findings(result: ImageResult, options: ContainerOptions,
+                     min_severity: str | None = None) -> list:
+    """Findings after --show-shadowed, --fixable-only and (optionally) severity."""
+    findings = result.findings
+    if not options.show_shadowed:
+        findings = [f for f in findings if not f.shadowed]
+    if options.fixable_only:
+        findings = [f for f in findings if f.fixable]
+    if min_severity:
+        threshold = SEVERITY_ORDER.get(min_severity.upper(), 4)
+        findings = [f for f in findings if SEVERITY_ORDER.get(f.severity, 4) <= threshold]
+    return findings
+
+
+def severity_counts(findings: list) -> dict:
+    counts = {severity: 0 for severity in SEVERITY_ORDER}
+    for finding in findings:
+        counts[finding.severity if finding.severity in counts else "UNKNOWN"] += 1
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# Scanner registry
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ScannerProfile:
+    id: str                    # "scout" | "trivy" | "grype"
+    display_name: str
+    tool_id: str               # key into TOOLS for install help
+    detect: Callable           # (docker, options) -> ScannerInfo | None
+    command: Callable          # (info, reference, remote, out_path, options) -> (argv, env)
+    parse: Callable            # (raw bytes, image, notes) -> list[ImageFinding]
+    supports_offline: bool
+    supports_remote: bool      # can scan without the image being local
+    min_version: str | None = None
+    needs_engine: bool = False
+    data_note: str = ""
+
+
+def _first_json(text: str):
+    try:
+        return json_objects(text)[0]
+    except ValueError:
+        return None
+
+
+def _detect_trivy(docker, options) -> ScannerInfo | None:
+    found = shutil.which("trivy")
+    if not found:
+        return None
+    command = ToolCommand([found], found, "path")
+    info = ScannerInfo("trivy", "Trivy", command)
+    process, error, _ = run_tool([found, "version", "--format", "json"], Path.cwd(),
+                                 60, encoding="utf-8")
+    if error is None and process.returncode == 0:
+        data = _first_json(process.stdout or "")
+        if isinstance(data, dict):
+            info.version = data.get("Version")
+            db = data.get("VulnerabilityDB") or {}
+            info.database_updated = db.get("UpdatedAt")
+            info.first_run = not db
+    return info
+
+
+def _trivy_command(info, reference, remote, out_path, options) -> tuple:
+    argv = [*info.command.argv, "image", "--format", "json", "--output", str(out_path),
+            "--scanners", "vuln", "--image-src", "remote" if remote else "docker"]
+    if options.offline:
+        argv += ["--offline-scan", "--skip-db-update"]
+    return argv + [reference], None
+
+
+def _detect_grype(docker, options) -> ScannerInfo | None:
+    found = shutil.which("grype")
+    if not found:
+        return None
+    info = ScannerInfo("grype", "Grype", ToolCommand([found], found, "path"))
+    process, error, _ = run_tool([found, "version", "-o", "json"], Path.cwd(), 60,
+                                 encoding="utf-8")
+    if error is None and process.returncode == 0:
+        data = _first_json(process.stdout or "")
+        if isinstance(data, dict):
+            info.version = data.get("version")
+    return info
+
+
+def _grype_command(info, reference, remote, out_path, options) -> tuple:
+    source = ("registry:" if remote else "docker:") + reference
+    env = None
+    if options.offline:
+        env = {"GRYPE_DB_AUTO_UPDATE": "false", "GRYPE_CHECK_FOR_APP_UPDATE": "false"}
+    return [*info.command.argv, source, "-o", "json", "--file", str(out_path)], env
+
+
+def _detect_scout(docker, options) -> ScannerInfo | None:
+    if docker is None:
+        return None
+    process, error, _ = run_docker(docker, ["scout", "version"], timeout=60)
+    if error is not None or process.returncode != 0:
+        return None
+    text = (process.stdout or "") + (process.stderr or "")
+    match = re.search(r"version:\s*v?(\d[\w.\-]*)", text)
+    return ScannerInfo("scout", "Docker Scout", docker,
+                       version=match.group(1) if match else None)
+
+
+def _scout_command(info, reference, remote, out_path, options) -> tuple:
+    target = f"registry://{reference}" if remote else reference
+    return [*info.command.argv, "scout", "cves", target, "--format", "sarif",
+            "--output", str(out_path)], None
+
+
+SCANNERS = [
+    ScannerProfile(
+        id="trivy", display_name="Trivy", tool_id="trivy",
+        detect=_detect_trivy, command=_trivy_command, parse=parse_trivy_json,
+        supports_offline=True, supports_remote=True,
+        data_note="Trivy matches locally against a downloaded database; "
+                  "no image content leaves this machine."),
+    ScannerProfile(
+        id="grype", display_name="Grype", tool_id="grype",
+        detect=_detect_grype, command=_grype_command, parse=parse_grype_json,
+        supports_offline=True, supports_remote=True,
+        data_note="Grype matches locally against a downloaded database; "
+                  "no image content leaves this machine."),
+    ScannerProfile(
+        id="scout", display_name="Docker Scout", tool_id="docker-scout",
+        detect=_detect_scout, command=_scout_command, parse=parse_scout_sarif,
+        supports_offline=False, supports_remote=True, needs_engine=True,
+        data_note="Docker Scout sends each image's package inventory (SBOM) to "
+                  "Docker's service for matching."),
+]
+SCANNERS_BY_ID = {profile.id: profile for profile in SCANNERS}
+SCANNER_NAMES = ("auto", *SCANNERS_BY_ID)
+
+
+def _scanner_missing(tool_id: str, rerun: str, image_count: int) -> MissingTool:
+    return MissingTool(
+        tool_id=tool_id, command=TOOLS[tool_id].command, resolver="containers",
+        project="", required_for=f"scanning the {image_count} container images",
+        fallback="the dependency manifest scan only", next_step=None)
+
+
+def recommended_scanner_tool() -> str:
+    """The first scanner, in auto order, with a verified install command here."""
+    for profile in SCANNERS:
+        if install_advice(profile.tool_id).command:
+            return profile.tool_id
+    return SCANNERS[0].tool_id
+
+
+def select_scanner(docker: ToolCommand | None, options: ContainerOptions,
+                   creport: ContainerReport) -> tuple:
+    """(profile, info) or (None, None) with the reason recorded in creport."""
+    if options.scanner != "auto":
+        profile = SCANNERS_BY_ID[options.scanner]
+        if options.offline and not profile.supports_offline:
+            creport.scanner_error = (f"{profile.display_name} needs the network and "
+                                     "is not available with --offline")
+            return None, None
+        info = profile.detect(docker, options)
+        if info is None:
+            tool_id = profile.tool_id
+            if profile.id == "scout" and docker is None:
+                tool_id = "docker"
+            creport.missing_tool = _scanner_missing(tool_id, options.rerun_hint,
+                                                    creport.targets_found)
+            return None, None
+        return profile, info
+    unavailable = []
+    for profile in SCANNERS:
+        if options.offline and not profile.supports_offline:
+            unavailable.append(f"{profile.display_name} (needs the network)")
+            continue
+        info = profile.detect(docker, options)
+        if info is not None:
+            if unavailable:
+                creport.warnings.append("unavailable with --offline: " + ", ".join(unavailable))
+            return profile, info
+    creport.missing_tool = _scanner_missing(recommended_scanner_tool(),
+                                            options.rerun_hint, creport.targets_found)
+    if unavailable:
+        creport.warnings.append("unavailable with --offline: " + ", ".join(unavailable))
+    return None, None
+
+
+_SCOUT_AUTH = re.compile(r"(?i)(not logged in|log ?in|authenticat|unauthori[sz]ed|"
+                         r"sign in|docker login)")
+_NOT_FOUND = re.compile(r"(?i)(not found|no such image|manifest unknown|does not exist)")
+
+
+def run_scanner(profile: ScannerProfile, info: ScannerInfo, result: ImageResult,
+                options: ContainerOptions) -> None:
+    """Scan one image into ``result``.  Temporary files are always removed."""
+    reference = result.target.reference
+    tmpdir = Path(tempfile.mkdtemp(prefix="checkdeps-image-"))
+    out_path = tmpdir / "report.json"
+    try:
+        argv, env = profile.command(info, reference, result.remote, out_path, options)
+        result.command = redact_secrets(" ".join(str(a) for a in argv))
+        if profile.needs_engine and not docker_command_allowed(
+                argv[len(info.command.argv):]):
+            raise ContainerCommandRefused(result.command)
+        process, error, reason = run_tool(argv, Path.cwd(), options.image_timeout,
+                                          environment=env, encoding="utf-8")
+        if error == ToolErrorKind.TIMEOUT:
+            result.status, result.reason, result.error_kind = (
+                ImageStatus.TIMEOUT, f"no result within {options.image_timeout}s", error)
+            return
+        if error is not None:
+            result.status, result.reason, result.error_kind = (
+                ImageStatus.SCANNER_FAILED, reason, error)
+            return
+        output = redact_secrets((process.stdout or "") + (process.stderr or ""))
+        result.output = output
+        if process.returncode != 0 or not out_path.is_file():
+            result.status = ImageStatus.SCANNER_FAILED
+            result.error_kind = ToolErrorKind.TOOL_EXECUTION_FAILED
+            if profile.id == "scout" and _SCOUT_AUTH.search(output) and not _NOT_FOUND.search(output):
+                result.reason = "Docker Scout needs you to be signed in"
+                result.advice = "docker login"
+            elif _NOT_FOUND.search(output):
+                result.status = ImageStatus.NOT_LOCAL
+                result.reason = "image not found"
+            else:
+                result.reason = _first_error_line(
+                    output, f"{profile.display_name} exited with {process.returncode}")
+            return
+        raw = out_path.read_bytes()
+        try:
+            findings = profile.parse(raw, reference, result.notes)
+        except ScannerOutputError as exc:
+            result.status, result.reason, result.error_kind = (
+                ImageStatus.SCANNER_FAILED, str(exc), ToolErrorKind.OUTPUT_INVALID)
+            return
+        if profile.id == "grype" and not info.database_updated:
+            info.database_updated = grype_database_built(raw)
+        result.findings = dedupe_image_findings(findings)
+        result.status = ImageStatus.SCANNED
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def scout_sbom_index(info: ScannerInfo, result: ImageResult,
+                     options: ContainerOptions) -> SbomIndex | None:
+    tmpdir = Path(tempfile.mkdtemp(prefix="checkdeps-sbom-"))
+    out_path = tmpdir / "sbom.json"
+    target = (f"registry://{result.target.reference}" if result.remote
+              else result.target.reference)
+    try:
+        process, error, reason = run_docker(
+            info.command, ["scout", "sbom", "--format", "json", "--output",
+                           str(out_path), target], timeout=options.image_timeout)
+        if error is not None or process.returncode != 0 or not out_path.is_file():
+            result.notes.append("SBOM unavailable; overwritten files not detected")
+            return None
+        return index_scout_sbom(out_path.read_bytes())
+    except ScannerOutputError as exc:
+        result.notes.append(f"SBOM unreadable ({exc}); overwritten files not detected")
+        return None
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Image result cache
+# ---------------------------------------------------------------------------
+
+
+def image_cache_key(info: ScannerInfo, result: ImageResult,
+                    options: ContainerOptions) -> str | None:
+    """Keyed by image ID or digest -- never by tag -- so rebuilds rescan."""
+    identity = result.local.id if result.local else None
+    if not identity:
+        return None
+    settings = json.dumps({"offline": options.offline, "remote": result.remote},
+                          sort_keys=True)
+    digest = hashlib.sha256(settings.encode("utf-8")).hexdigest()[:12]
+    return f"image::{info.id}::{info.version}::{identity}::{digest}"
+
+
+def _finding_to_cache(finding: ImageFinding) -> dict:
+    return {k: v for k, v in asdict(finding).items()
+            if k not in ("origin", "from_base_image", "also_in_manifest_scan")}
+
+
+def _finding_from_cache(entry: dict) -> ImageFinding:
+    known = {f.name for f in fields(ImageFinding)}
+    return ImageFinding(**{k: v for k, v in entry.items() if k in known})
+
+
+# ---------------------------------------------------------------------------
+# Remediation hints
+# ---------------------------------------------------------------------------
+
+
+def _parse_timestamp(value: str):
+    if not value:
+        return None
+    text = re.sub(r"(\.\d{6})\d+", r"\1", value.strip()).replace("Z", "+00:00")
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def describe_age(created: str) -> str | None:
+    stamp = _parse_timestamp(created)
+    if stamp is None:
+        return None
+    from datetime import datetime, timezone
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    days = (datetime.now(timezone.utc) - stamp).days
+    if days < 1:
+        return "less than a day old"
+    if days < 14:
+        return f"{days} {_plural(days, 'day')} old"
+    if days < 60:
+        return f"{days // 7} weeks old"
+    if days < 730:
+        return f"{days // 30} months old"
+    return f"{days // 365} years old"
+
+
+def is_pinned_by_digest(reference: str) -> bool:
+    return "@sha256:" in reference
+
+
+def split_reference(reference: str) -> tuple:
+    """(repository, tag) -- tag is None for digests or untagged references."""
+    if "@" in reference:
+        return reference.split("@", 1)[0], None
+    last = reference.rsplit("/", 1)[-1]
+    if ":" in last:
+        repo, _, tag = reference.rpartition(":")
+        return repo, tag
+    return reference, None
+
+
+def remote_manifest(docker: ToolCommand, reference: str) -> tuple:
+    """``docker buildx imagetools inspect`` manifest: (data, error_kind, message)."""
+    process, error, reason = run_docker(
+        docker, ["buildx", "imagetools", "inspect", reference,
+                 "--format", "{{json .Manifest}}"], timeout=DOCKER_QUERY_TIMEOUT)
+    if error is not None:
+        return None, "error", reason
+    text = (process.stdout or "") + (process.stderr or "")
+    if process.returncode != 0:
+        if re.search(r"(?i)toomanyrequests|rate limit|\b429\b", text):
+            return None, "rate_limited", "rate limited"
+        if _NOT_FOUND.search(text):
+            return None, "missing", "not found"
+        return None, "error", _first_error_line(redact_secrets(text), "inspect failed")
+    data = _first_json(process.stdout or "")
+    if not isinstance(data, dict):
+        return None, "error", "unexpected manifest output"
+    return data, None, None
+
+
+def check_freshness(docker: ToolCommand, result: ImageResult) -> None:
+    target, local = result.target, result.local
+    if local is None or target.role == ImageRole.BUILT:
+        return
+    if is_pinned_by_digest(target.reference):
+        result.hints["freshness"] = {"status": "pinned",
+                                     "message": "pinned by digest"}
+        return
+    manifest, kind, message = remote_manifest(docker, target.reference)
+    if manifest is None:
+        result.hints["freshness"] = {"status": "unknown", "message": message}
+        return
+    remote = {manifest.get("digest")}
+    for entry in manifest.get("manifests") or []:
+        platform = entry.get("platform") or {}
+        if ((not platform.get("architecture") or platform.get("architecture") == local.architecture)
+                and (not platform.get("os") or platform.get("os") == local.os)):
+            remote.add(entry.get("digest"))
+    remote.discard(None)
+    local_digests = {d.split("@", 1)[1] for d in local.repo_digests if "@" in d}
+    if local.id.startswith("sha256:"):
+        local_digests.add(local.id)
+    age = describe_age(local.created)
+    if local_digests & remote:
+        result.hints["freshness"] = {"status": "up_to_date", "local_created": local.created,
+                                     "remote_digest": manifest.get("digest")}
+        return
+    result.hints["freshness"] = {
+        "status": "newer_published", "local_created": local.created,
+        "local_digests": sorted(local_digests), "remote_digest": manifest.get("digest"),
+        "message": (f"A newer image is published for {target.reference}"
+                    + (f" (local: {age})" if age else "")
+                    + f". docker pull {target.reference} and rescan."),
+    }
+
+
+def check_running_container(docker: ToolCommand, result: ImageResult) -> None:
+    target, local = result.target, result.local
+    if not target.container_name or local is None:
+        return
+    process, error, _ = run_docker(docker, ["inspect", "--type", "container",
+                                            target.container_name])
+    if error is not None or process.returncode != 0:
+        return
+    try:
+        image_id = json.loads(process.stdout)[0].get("Image")
+    except (ValueError, IndexError, AttributeError, TypeError):
+        return
+    if image_id and image_id != local.id:
+        result.hints["running_container_outdated"] = True
+        service = target.service or target.container_name
+        result.hints["running_container_message"] = (
+            f"Container {target.container_name} runs an older image than the local "
+            f"tag; recreate it (docker compose up -d {service}).")
+
+
+# Product lines for endoflife.date.  Unmapped images are skipped silently.
+EOL_PRODUCTS = {
+    "node": "nodejs", "postgres": "postgresql", "postgis/postgis": "postgresql",
+    "rabbitmq": "rabbitmq", "python": "python", "nginx": "nginx",
+    "eclipse-temurin": "eclipse-temurin", "quay.io/keycloak/keycloak": "keycloak",
+    "keycloak/keycloak": "keycloak", "golang": "go", "redis": "redis",
+    "mysql": "mysql", "mariadb": "mariadb", "mongo": "mongodb",
+    "debian": "debian", "ubuntu": "ubuntu", "alpine": "alpine",
+    "php": "php", "ruby": "ruby", "httpd": "apache-http-server",
+}
+EOL_CODENAMES = {
+    "stretch": ("debian", "9"), "buster": ("debian", "10"),
+    "bullseye": ("debian", "11"), "bookworm": ("debian", "12"),
+    "trixie": ("debian", "13"), "bionic": ("ubuntu", "18.04"),
+    "focal": ("ubuntu", "20.04"), "jammy": ("ubuntu", "22.04"),
+    "noble": ("ubuntu", "24.04"),
+}
+EOL_URL = "https://endoflife.date/api/{}.json"
+
+
+def _repository_name(repository: str) -> str:
+    for prefix in ("docker.io/library/", "docker.io/", "index.docker.io/library/",
+                   "library/"):
+        if repository.startswith(prefix):
+            return repository[len(prefix):]
+    return repository
+
+
+def eol_candidates(reference: str) -> list:
+    """[(product, [cycle candidates, most specific first])] for one image."""
+    repository, tag = split_reference(reference)
+    if not tag:
+        return []
+    name = _repository_name(repository)
+    product = EOL_PRODUCTS.get(name) or EOL_PRODUCTS.get(name.rsplit("/", 1)[-1])
+    out = []
+    match = re.match(r"^v?(\d+(?:\.\d+)*)", tag)
+    if product and match:
+        parts = match.group(1).split(".")
+        out.append((product, [".".join(parts[:n]) for n in range(min(len(parts), 2), 0, -1)]))
+    for word in re.split(r"[-_]", tag):
+        if word in EOL_CODENAMES:
+            distro, cycle = EOL_CODENAMES[word]
+            out.append((distro, [cycle]))
+        alpine = re.match(r"^alpine(\d+\.\d+)", word)
+        if alpine:
+            out.append(("alpine", [alpine.group(1)]))
+    return out
+
+
+def _cached_json(cache: dict, key: str, fetch) -> tuple:
+    entry = cache.get(key)
+    if entry and entry.get("expires", 0) > time.time():
+        return entry.get("data"), False
+    data = fetch()
+    if data is not None:
+        cache[key] = {"expires": time.time() + CACHE_TTL, "data": data}
+        return data, True
+    return None, False
+
+
+def check_eol(result: ImageResult, cache: dict, options: ContainerOptions) -> bool:
+    """Fill hints.eol; returns True when the cache changed."""
+    reference = result.target.built_from or result.target.reference
+    candidates = eol_candidates(reference)
+    if not candidates:
+        return False
+    from datetime import date
+    dirty = False
+    reports = []
+    for product, cycles in candidates:
+        def fetch(product=product):
+            if options.offline:
+                return None
+            try:
+                response = requests.get(EOL_URL.format(product), timeout=15)
+                return response.json() if response.status_code == 200 else None
+            except (requests.RequestException, ValueError):
+                return None
+        data, changed = _cached_json(cache, f"eol::{product}", fetch)
+        dirty |= changed
+        if not isinstance(data, list):
+            continue
+        by_cycle = {str(entry.get("cycle")): entry for entry in data if isinstance(entry, dict)}
+        entry = next((by_cycle[c] for c in cycles if c in by_cycle), None)
+        if entry is None:
+            continue
+        eol = entry.get("eol")
+        reached = False
+        if eol is True:
+            reached = True
+        elif isinstance(eol, str):
+            try:
+                reached = date.fromisoformat(eol) <= date.today()
+            except ValueError:
+                reached = False
+        reports.append({"image": reference, "product": product,
+                        "cycle": str(entry.get("cycle")), "eol": eol,
+                        "reached": reached})
+    result.hints["eol"] = reports or None
+    return dirty
+
+
+@dataclass
+class TagTrack:
+    version: list            # numeric components
+    variant: str | None
+
+    def tag(self, version: list | None = None, variant: str | None = "__same__") -> str:
+        parts = ".".join(str(p) for p in (version if version is not None else self.version))
+        variant = self.variant if variant == "__same__" else variant
+        return parts + (f"-{variant}" if variant else "")
+
+
+FLOATING_TAG = "floating tag -- pin a version to make scans reproducible"
+# Slimmer or newer-distro siblings of a variant, from a maintained list.
+SLIM_SIBLINGS = {
+    "alpine": "alpine-slim",
+    "bookworm": "slim-bookworm",
+    "slim-bookworm": "slim-trixie",
+    "bullseye": "slim-bullseye",
+    "slim-bullseye": "slim-bookworm",
+    "trixie": "slim-trixie",
+    "jdk": "jre",
+    "jdk-jammy": "jre-jammy",
+    "jdk-noble": "jre-noble",
+}
+
+
+def parse_tag_track(tag: str | None) -> TagTrack | None:
+    """``1.27-alpine`` -> ([1, 27], "alpine"); floating tags -> None."""
+    if not tag:
+        return None
+    match = re.match(r"^v?(\d+(?:\.\d+)*)(?:-(.+))?$", tag)
+    if not match:
+        return None
+    return TagTrack([int(p) for p in match.group(1).split(".")], match.group(2))
+
+
+def is_floating_tag(tag: str | None) -> bool:
+    return tag is None or not re.search(r"\d", tag)
+
+
+def suggest_tags(docker: ToolCommand, reference: str, cache: dict) -> tuple:
+    """
+    Probe a small set of newer tags in the same track.
+
+    Returns (candidates, note, cache_dirty).  Each candidate is a dict with
+    ``reference`` and ``kind`` (same-variant | slimmer-variant | major).
+    Probes are sequential and capped, and stop at the first rate limit.
+    """
+    repository, tag = split_reference(reference)
+    if is_pinned_by_digest(reference):
+        return [], "pinned by digest", False
+    if is_floating_tag(tag):
+        return [], FLOATING_TAG, False
+    track = parse_tag_track(tag)
+    if track is None:
+        return [], "tag is not a version track", False
+
+    probes = {"count": 0, "stopped": None}
+    dirty = False
+
+    def exists(candidate_tag: str):
+        nonlocal dirty
+        if probes["stopped"]:
+            return None
+        ref = f"{repository}:{candidate_tag}"
+        key = f"tag::{ref}"
+        entry = cache.get(key)
+        if entry and entry.get("expires", 0) > time.time():
+            return entry.get("data")
+        if probes["count"] >= TAG_PROBE_LIMIT:
+            probes["stopped"] = f"probe limit ({TAG_PROBE_LIMIT}) reached"
+            return None
+        probes["count"] += 1
+        _, kind, message = remote_manifest(docker, ref)
+        if kind == "rate_limited":
+            probes["stopped"] = "rate limited"
+            return None
+        if kind == "error":
+            probes["stopped"] = message
+            return None
+        found = kind is None
+        cache[key] = {"expires": time.time() + CACHE_TTL, "data": found}
+        dirty = True
+        return found
+
+    candidates = []
+    newest = track.version
+    if len(track.version) >= 2:
+        major, minor = track.version[0], track.version[1]
+        misses = 0
+        step = 1
+        while misses < 2 and not probes["stopped"]:
+            version = [major, minor + step]
+            found = exists(track.tag(version))
+            if found is None:
+                break
+            if found:
+                misses = 0
+                newest = version
+                candidates.append({"reference": f"{repository}:{track.tag(version)}",
+                                   "kind": "same-variant"})
+            else:
+                misses += 1
+            step += 1
+    sibling = SLIM_SIBLINGS.get(track.variant or "")
+    if sibling:
+        for version in ([newest, track.version] if newest != track.version else [track.version]):
+            candidate_tag = track.tag(version, sibling)
+            if exists(candidate_tag):
+                candidates.append({"reference": f"{repository}:{candidate_tag}",
+                                   "kind": "slimmer-variant"})
+                break
+    # Higher majors are listed, never proposed as drop-in replacements.
+    for bump in (1, 2):
+        if probes["stopped"]:
+            break
+        major = track.version[0] + bump
+        shapes = ([track.tag([major, 0]), track.tag([major])]
+                  if len(track.version) >= 2 else [track.tag([major])])
+        hit = next((shape for shape in shapes if exists(shape)), None)
+        if hit is None:
+            break
+        candidates.append({"reference": f"{repository}:{hit}", "kind": "major"})
+    return candidates, probes["stopped"], dirty
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
+
+def _plan(discovery: DiscoveryResult, options: ContainerOptions,
+          creport: ContainerReport) -> list:
+    """The targets to scan, in a stable order; the rest go to ``unscanned``."""
+    planned = []
+    for target in discovery.targets:
+        if (target.role == ImageRole.BUILD_STAGE and target.origin != "explicit"
+                and target.reference in discovery.covered_bases):
+            continue      # also the shipped base: its built image covers it
+        if target.role == ImageRole.BUILD_STAGE and target.origin != "explicit" \
+                and not options.include_build_stages:
+            creport.unscanned.append({
+                "reference": target.reference, "role": target.role,
+                "source_file": target.source_file,
+                "reason": "build-only base (use --include-build-stages)"})
+            continue
+        planned.append(target)
+    for target in discovery.targets.unresolved:
+        creport.unscanned.append({
+            "reference": target.reference, "role": target.role,
+            "source_file": target.source_file,
+            "reason": f"unresolved image reference: {target.unresolved}"})
+    order = {"compose": 0, "dockerfile": 1, "explicit": 2}
+    planned.sort(key=lambda t: (order.get(t.origin, 3), _ROLE_RANK[t.role], t.reference))
+    return planned
+
+
+def _scan_one(result: ImageResult, docker, profile, info, options,
+              cache: dict, engine_ok: bool) -> bool:
+    """Scan one target; returns True when the cache changed."""
+    target = result.target
+    if engine_ok:
+        result.local = inspect_local_image(docker, target.reference)
+        if result.local is None and options.pull_images and target.role != ImageRole.BUILT:
+            process, error, _ = run_docker(docker, ["pull", target.reference],
+                                           timeout=options.image_timeout, allow_pull=True)
+            if error is None and process.returncode == 0:
+                result.notes.append(f"pulled {target.reference} (--pull-images)")
+                result.local = inspect_local_image(docker, target.reference)
+    if result.local is None:
+        if target.role == ImageRole.BUILT:
+            result.status = ImageStatus.NOT_BUILT
+            result.reason = "image has not been built"
+            result.advice = (f"docker compose build {target.service}" if target.service
+                             else "build the image")
+            return False
+        if not engine_ok and profile.needs_engine:
+            result.status = ImageStatus.SKIPPED
+            result.reason = "Docker engine not running"
+            return False
+        if profile.supports_remote and not options.offline:
+            result.remote = True
+        else:
+            result.status = ImageStatus.NOT_LOCAL
+            result.reason = "not available locally"
+            result.advice = f"docker pull {target.reference} (or --pull-images)"
+            return False
+
+    if target.built_from and engine_ok:
+        base = inspect_local_image(docker, target.built_from)
+        if base is not None:
+            result.base_layers = base.layers
+
+    key = image_cache_key(info, result, options)
+    entry = cache.get(key) if key else None
+    if entry and entry.get("expires", 0) > time.time():
+        result.findings = [_finding_from_cache(f) for f in entry.get("findings", [])]
+        result.notes.extend(entry.get("notes", []))
+        result.status = ImageStatus.SCANNED
+        result.cached = True
+        return False
+
+    run_scanner(profile, info, result, options)
+    if result.status != ImageStatus.SCANNED:
+        return False
+    if profile.id == "scout":
+        index = scout_sbom_index(info, result, options)
+        if index is not None:
+            apply_sbom_index(result.findings, index)
+    elif result.local is not None:
+        apply_layer_shadowing(result.findings, result.local.layers)
+    if key:
+        cache[key] = {"expires": time.time() + CACHE_TTL,
+                      "findings": [_finding_to_cache(f) for f in result.findings],
+                      "notes": list(result.notes)}
+        return True
+    return False
+
+
+def scan_candidate(docker, profile, info, reference, options) -> dict:
+    """Scan one tag candidate for comparison: counts, or why there are none."""
+    target = ImageTarget(reference=reference, origin="candidate", source_file="")
+    result = ImageResult(target)
+    local = inspect_local_image(docker, reference) if docker else None
+    if local is None:
+        if options.pull_images and docker is not None:
+            process, error, _ = run_docker(docker, ["pull", reference],
+                                           timeout=options.image_timeout, allow_pull=True)
+            if error is None and process.returncode == 0:
+                local = inspect_local_image(docker, reference)
+        if local is None:
+            if not profile.supports_remote or options.offline:
+                return {"scanned": False, "note": "not available locally"}
+            result.remote = True
+    result.local = local
+    run_scanner(profile, info, result, options)
+    if result.status != ImageStatus.SCANNED:
+        return {"scanned": False, "note": result.reason}
+    counts = severity_counts([f for f in result.findings if not f.shadowed])
+    return {"scanned": True, "counts": counts}
+
+
+def scan_containers(paths: list, options: ContainerOptions,
+                    report: "ParseReport | None" = None,
+                    quiet: bool = False) -> ContainerReport:
+    """Discover, scan and explain the images a project builds and runs."""
+    creport = ContainerReport()
+    docker = find_docker()
+    discovery = discover_images(paths, options, docker)
+    creport.discovery = discovery.lines
+    creport.warnings.extend(discovery.warnings)
+    planned = _plan(discovery, options, creport)
+    creport.targets_found = len(planned)
+    if not planned:
+        return creport
+
+    engine_ok = False
+    if docker is None:
+        creport.engine_error = "Docker is not installed, so local images cannot be read"
+    else:
+        engine_ok, _, reason = engine_status(docker)
+        if not engine_ok:
+            creport.engine_error = reason
+
+    profile, info = select_scanner(docker, options, creport)
+    creport.images = [ImageResult(target) for target in planned]
+    if profile is None:
+        for result in creport.images:
+            result.status = ImageStatus.SKIPPED
+            result.reason = "no container scanner available"
+        return creport
+    creport.scanner = info
+    if profile.needs_engine and not engine_ok:
+        for result in creport.images:
+            result.status = ImageStatus.SKIPPED
+            result.reason = creport.engine_error or "Docker engine not running"
+        return creport
+    if info.first_run and not quiet:
+        console.print("  [dim]Trivy is downloading its vulnerability database "
+                      "(first run)...[/dim]")
+
+    cache = _load_cache()
+    dirty = False
+    fatal: ImageResult | None = None
+    interactive = not quiet and console.is_terminal
+    queue = list(creport.images)
+    # A built image that does not exist means its base is scanned instead.
+    index = 0
+    while index < len(queue):
+        result = queue[index]
+        index += 1
+        if fatal is not None:
+            result.status, result.reason, result.advice = (
+                fatal.status, fatal.reason, fatal.advice)
+            continue
+        label = f"scanning {index}/{len(queue)} {result.target.reference}..."
+        try:
+            if interactive:
+                with console.status(f"[dim]{label}[/dim]"):
+                    dirty |= _scan_one(result, docker, profile, info, options,
+                                       cache, engine_ok)
+            else:
+                dirty |= _scan_one(result, docker, profile, info, options,
+                                   cache, engine_ok)
+        except ContainerCommandRefused as exc:
+            result.status, result.reason = ImageStatus.SKIPPED, str(exc)
+        if result.advice == "docker login":
+            fatal = result
+        if (result.status == ImageStatus.NOT_BUILT and result.target.built_from
+                and result.target.built_from not in discovery.targets.by_reference
+                and result.target.built_from in discovery.covered_bases):
+            base = ImageTarget(reference=result.target.built_from, origin="dockerfile",
+                               source_file=result.target.source_file,
+                               role=ImageRole.BASE)
+            base.also_named_by.append(f"base of unbuilt {result.target.reference}")
+            discovery.targets.add(base)
+            extra = ImageResult(base)
+            queue.append(extra)
+            creport.images.append(extra)
+
+    for result in creport.images:
+        if result.status == ImageStatus.SCANNED:
+            postprocess_findings(result, report)
+
+    if docker is not None and engine_ok:
+        for result in creport.images:
+            if options.check_freshness and result.local is not None:
+                check_freshness(docker, result)
+                check_running_container(docker, result)
+            if options.check_eol:
+                dirty |= check_eol(result, cache, options)
+            if options.suggest_tags and result.status == ImageStatus.SCANNED:
+                reference = result.target.built_from if result.target.role == ImageRole.BUILT \
+                    else result.target.reference
+                if not reference:
+                    continue
+                candidates, note, changed = suggest_tags(docker, reference, cache)
+                dirty |= changed
+                for candidate in candidates:
+                    if candidate["kind"] != "major" or options.suggest_tags == "major":
+                        candidate.update(scan_candidate(docker, profile, info,
+                                                        candidate["reference"], options))
+                    else:
+                        candidate.update({"scanned": False,
+                                          "note": "major upgrade -- check migration notes"})
+                result.hints["tag_candidates"] = candidates
+                result.hints["tag_base"] = reference
+                if note:
+                    result.hints["tag_note"] = note
+    elif options.check_eol:
+        for result in creport.images:
+            dirty |= check_eol(result, cache, options)
+
+    if dirty:
+        _save_cache(cache)
+    return creport
+
+
+# ---------------------------------------------------------------------------
 # Output renderers
 # ---------------------------------------------------------------------------
 
@@ -4446,7 +6735,8 @@ def _dependency_json(dep: Dependency) -> dict:
 
 
 def print_json_output(report: ParseReport, vuln_map: dict,
-                      min_severity: str = "LOW") -> int:
+                      min_severity: str = "LOW",
+                      containers: dict | None = None) -> int:
     min_order = SEVERITY_ORDER.get(min_severity.upper(), 4)
     deps = report.dependencies
 
@@ -4507,8 +6797,424 @@ def print_json_output(report: ParseReport, vuln_map: dict,
             for i in report.issues
         ],
     }
+    if containers is not None:
+        output["containers"] = containers
     print(json.dumps(output, indent=2))
     return len(findings)
+
+
+# ---------------------------------------------------------------------------
+# Container image output
+# ---------------------------------------------------------------------------
+
+
+def _scanner_label(info: ScannerInfo | None) -> str:
+    if info is None:
+        return "none"
+    return info.display_name + (f" {info.version}" if info.version else "")
+
+
+def missing_scanner_lines(creport: ContainerReport, options: ContainerOptions,
+                          platform: str | None = None,
+                          os_release_path: str = OS_RELEASE_PATH) -> list:
+    """Actionable help when no container scanner could run."""
+    missing = creport.missing_tool
+    tool = missing.tool
+    advice = install_advice(tool.id, platform, os_release_path)
+    count = creport.targets_found
+    lines = []
+    if options.scanner == "auto":
+        lines.append("no container scanner found")
+        lines.append("")
+        lines.append("checkdeps uses a container scanner (Trivy, Grype or Docker "
+                     "Scout) to find vulnerable OS packages and binaries inside the "
+                     f"{count} {_plural(count, 'image')} this project builds and runs.")
+    else:
+        lines.append(f"{tool.display_name} is not installed.")
+        lines.append("")
+        lines.append(f"checkdeps uses {tool.display_name} to {tool.purpose}.")
+    lines.append("")
+    platform_name = describe_platform(advice.platform, os_release_path)
+    if advice.package_manager is not None:
+        lines.append(f"{platform_name} detected, "
+                     f"{advice.package_manager.display_name} detected.")
+    else:
+        lines.append(f"{platform_name} detected, but no supported package "
+                     "manager was found.")
+    lines.append("")
+    if advice.command:
+        lines.append(f"Install {tool.display_name}:")
+        lines.append(f"  {advice.command}")
+    else:
+        lines.append(f"Install {tool.display_name} by following:")
+        lines.append(f"  {advice.homepage}")
+    lines.append("")
+    lines.append("Then rerun:")
+    lines.append(f"  {options.rerun_hint}")
+    return lines
+
+
+def _image_notes(result: ImageResult, options: ContainerOptions) -> str:
+    notes = []
+    if result.status != ImageStatus.SCANNED:
+        notes.append(result.reason or result.status.replace("_", " "))
+        if result.advice:
+            notes.append(result.advice)
+        return "; ".join(notes)
+    visible = visible_findings(result, options)
+    if visible and not any(f.fixable for f in visible):
+        notes.append("no fixes published")
+    shadowed = [f for f in result.findings if f.shadowed]
+    if shadowed and not options.show_shadowed:
+        names = sorted({f.display_location.rsplit("/", 1)[-1] for f in shadowed})
+        notes.append(f"+{len(shadowed)} shadowed ({', '.join(names[:2])})")
+    if result.remote:
+        notes.append("scanned from registry")
+    freshness = result.hints.get("freshness") or {}
+    if freshness.get("status") == "newer_published":
+        notes.append("newer image published")
+    if result.hints.get("running_container_outdated"):
+        notes.append("container runs older image")
+    for eol in result.hints.get("eol") or []:
+        if eol["reached"]:
+            notes.append(f"{eol['product']} {eol['cycle']} EOL")
+    return "; ".join(notes)
+
+
+def _counts_cells(counts: dict) -> list:
+    return [str(counts["CRITICAL"]), str(counts["HIGH"]),
+            str(counts["MEDIUM"]), str(counts["LOW"])]
+
+
+def _group_by_package(findings: list) -> list:
+    groups: dict = {}
+    for finding in findings:
+        groups.setdefault((finding.package, finding.installed_version), []).append(finding)
+    rows = []
+    for (package, version), items in groups.items():
+        items.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 4), f.vuln_id))
+        rows.append((package, version, items))
+    rows.sort(key=lambda row: (SEVERITY_ORDER.get(row[2][0].severity, 4),
+                               -len(row[2]), row[0]))
+    return rows
+
+
+def _natural_key(text: str) -> list:
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in re.split(r"(\d+)", text) if part]
+
+
+def _fixed_in(items: list) -> str:
+    """Distinct fixed versions, naturally ordered for reading -- not a claim
+    about distro version ordering, which is the scanner's business."""
+    fixed = sorted({f.fixed_version for f in items if f.fixed_version}, key=_natural_key)
+    if not fixed:
+        return "no fix"
+    text = ", ".join(fixed[:2]) + (" ..." if len(fixed) > 2 else "")
+    if any(not f.fixable for f in items):
+        text += " (some unfixed)"
+    return text
+
+
+def _finding_breakdown(items: list) -> str:
+    counts = severity_counts(items)
+    return " ".join(f"{counts[s]}{s[0]}" for s in SEVERITY_ORDER if counts[s])
+
+
+def print_container_report(creport: ContainerReport, options: ContainerOptions) -> None:
+    console.print()
+    scanned = sum(1 for r in creport.images if r.status == ImageStatus.SCANNED)
+    build_only = sum(1 for u in creport.unscanned if u["role"] == ImageRole.BUILD_STAGE)
+    extras = [f"{len(creport.images)} {_plural(len(creport.images), 'image')}"]
+    if build_only:
+        extras.append(f"{build_only} build-only {_plural(build_only, 'base')} not scanned")
+    console.print(f"[bold]Container images[/bold] -- scanner: "
+                  f"{_scanner_label(creport.scanner)}  ({', '.join(extras)})",
+                  highlight=False)
+    if creport.scanner is not None:
+        profile = SCANNERS_BY_ID[creport.scanner.id]
+        line = profile.data_note
+        if creport.scanner.database_updated:
+            line += f" Database updated {creport.scanner.database_updated}."
+        console.print(f"[dim]{line}[/dim]", highlight=False)
+    if options.verbose:
+        for line in creport.discovery:
+            console.print(f"  [dim]{line}[/dim]", highlight=False)
+    for warning in creport.warnings:
+        console.print(f"  [yellow]warning[/yellow] {redact_secrets(warning)}", highlight=False)
+    if creport.engine_error and (not creport.scanner_ran or options.verbose):
+        console.print(f"  [yellow]warning[/yellow] {creport.engine_error}", highlight=False)
+    if creport.scanner_error:
+        console.print(f"  [yellow]warning[/yellow] {creport.scanner_error}", highlight=False)
+    if creport.missing_tool is not None:
+        lines = missing_scanner_lines(creport, options)
+        console.print(f"  [yellow]warning[/yellow] {lines[0]}", highlight=False)
+        for line in lines[1:]:
+            console.print(f"  {line}", highlight=False)
+    if not creport.images:
+        if creport.targets_found == 0 and not creport.unscanned:
+            console.print("  [dim]No container images found.[/dim]")
+        _print_unscanned(creport)
+        return
+
+    table = Table(box=box.ROUNDED, expand=False)
+    table.add_column("Image", style="bold", no_wrap=True)
+    for name in ("Crit", "High", "Med", "Low"):
+        table.add_column(name, justify="right")
+    table.add_column("Fixable C/H", justify="right", no_wrap=True)
+    table.add_column("Notes", overflow="fold")
+    for result in creport.images:
+        if result.status == ImageStatus.SCANNED:
+            visible = visible_findings(result, options)
+            counts = severity_counts(visible)
+            fixable = severity_counts([f for f in visible if f.fixable])
+            cells = _counts_cells(counts) + [f"{fixable['CRITICAL']}/{fixable['HIGH']}"]
+        else:
+            cells = ["-"] * 5
+        table.add_row(result.target.reference, *cells, _image_notes(result, options))
+    console.print(table)
+    _print_unscanned(creport)
+
+    for result in creport.images:
+        if result.status != ImageStatus.SCANNED:
+            if options.verbose and result.output:
+                console.print(f"  [dim]{result.target.reference}: {result.command}[/dim]",
+                              highlight=False)
+                for line in _log_tail(result.output, 15):
+                    console.print(f"    [dim]{line}[/dim]", highlight=False)
+            continue
+        shadowed = [f for f in result.findings if f.shadowed]
+        findings = visible_findings(result, options, options.min_severity)
+        if not findings and not (shadowed and not options.show_shadowed):
+            continue
+        console.print()
+        console.print(f" [bold]{result.target.reference}[/bold]", highlight=False)
+        if options.verbose:
+            console.print(f"  [dim]{result.target.describe_source}"
+                          + (f", built from {result.target.built_from}"
+                             if result.target.built_from else "")
+                          + (" (cached result)" if result.cached else "") + "[/dim]",
+                          highlight=False)
+            for note in result.notes:
+                console.print(f"  [dim]{note}[/dim]", highlight=False)
+        if findings:
+            detail = Table(box=box.SIMPLE, expand=False, pad_edge=False)
+            detail.add_column("Package", style="bold", overflow="fold")
+            detail.add_column("Installed", overflow="fold")
+            detail.add_column("Origin")
+            detail.add_column("Findings", justify="right")
+            detail.add_column("Worst", justify="center")
+            detail.add_column("Fixed in", style="green")
+            detail.add_column("Location", style="dim", overflow="fold")
+            for package, version, items in _group_by_package(findings):
+                location = items[0].display_location
+                if any(f.shadowed for f in items):
+                    location += " (shadowed)"
+                row = [package, version, ORIGIN_SHORT.get(items[0].origin, "?"),
+                       _finding_breakdown(items), severity_text(items[0].severity),
+                       _fixed_in(items), location]
+                detail.add_row(*row)
+            console.print(detail)
+            if options.verbose:
+                for package, version, items in _group_by_package(findings):
+                    console.print(f"    [dim]{package} {version}: "
+                                  + ", ".join(f"{f.vuln_id} ({f.severity})" for f in items)
+                                  + "[/dim]", highlight=False)
+        if shadowed and not options.show_shadowed:
+            paths = sorted({f.display_location for f in shadowed})
+            names = sorted({p.rsplit("/", 1)[-1] for p in paths})
+            console.print(
+                f"    [dim]{len(shadowed)} {_plural(len(shadowed), 'finding')} in files "
+                "overwritten by a later layer (not reachable at runtime)\n"
+                f"    -- {', '.join(names[:3])} at {', '.join(paths[:3])}. "
+                "Use --show-shadowed to list them.[/dim]", highlight=False)
+
+    _print_hints(creport, options)
+
+
+def _print_unscanned(creport: ContainerReport) -> None:
+    for item in creport.unscanned:
+        console.print(f"  [dim]not scanned: {item['reference']} ({item['role']}) -- "
+                      f"{item['reason']}[/dim]", highlight=False)
+
+
+def _print_hints(creport: ContainerReport, options: ContainerOptions) -> None:
+    if options.check_freshness:
+        lines = []
+        for result in creport.images:
+            freshness = result.hints.get("freshness") or {}
+            if freshness.get("status") == "newer_published":
+                lines.append(freshness["message"])
+            elif freshness.get("status") == "unknown" and options.verbose:
+                lines.append(f"{result.target.reference}: freshness unknown "
+                             f"({freshness.get('message')})")
+            if result.hints.get("running_container_outdated"):
+                lines.append(result.hints["running_container_message"])
+        console.print()
+        console.print("[bold]Freshness[/bold]")
+        for line in lines or ["All local images match their published tags."]:
+            console.print(f"  {line}", highlight=False)
+    if options.suggest_tags:
+        console.print()
+        console.print("[bold]Upgrade candidates[/bold] [dim](suggestions only; "
+                      "compatibility is not checked)[/dim]")
+        shown = False
+        for result in creport.images:
+            base = result.hints.get("tag_base")
+            candidates = result.hints.get("tag_candidates") or []
+            note = result.hints.get("tag_note")
+            if not base:
+                continue
+            shown = True
+            own = severity_counts(visible_findings(result, options))
+            label = base if base == result.target.reference else \
+                f"{base} (base of {result.target.reference})"
+            console.print(f"  {label:<44} C {own['CRITICAL']:>3}  H {own['HIGH']:>3}",
+                          highlight=False)
+            for candidate in candidates:
+                kind = {"same-variant": "same variant",
+                        "slimmer-variant": "slimmer variant; check modules you use",
+                        "major": "major upgrade -- check migration notes"}[candidate["kind"]]
+                if candidate.get("scanned"):
+                    c = candidate["counts"]
+                    console.print(f"  -> {candidate['reference']:<42} C {c['CRITICAL']:>3}  "
+                                  f"H {c['HIGH']:>3}   ({kind})", highlight=False)
+                else:
+                    reason = candidate.get("note") or "not scanned"
+                    suffix = "" if reason == kind else f"; {reason}"
+                    console.print(f"  -> {candidate['reference']:<42}            ({kind}{suffix})",
+                                  highlight=False)
+            if note:
+                console.print(f"    [dim]{note}[/dim]", highlight=False)
+        if not shown:
+            console.print("  [dim]No candidates checked.[/dim]")
+    if options.check_eol:
+        console.print()
+        console.print("[bold]End of life[/bold]")
+        lines = []
+        for result in creport.images:
+            for eol in result.hints.get("eol") or []:
+                if eol["reached"]:
+                    when = f" on {eol['eol']}" if isinstance(eol["eol"], str) else ""
+                    lines.append(f"{eol['image']} -- {eol['product']} {eol['cycle']} "
+                                 f"reached end of life{when}")
+        for line in dict.fromkeys(lines or ["No mapped base image has reached end of life."]):
+            console.print(f"  {line}", highlight=False)
+
+
+def print_container_list(creport: ContainerReport, options: ContainerOptions) -> int:
+    """One line per image finding and per unscannable image."""
+    if creport.missing_tool is not None:
+        lines = missing_scanner_lines(creport, options)
+        print(f"[containers] warning: {lines[0]}")
+    for message in filter(None, [creport.engine_error if not creport.scanner_ran else None,
+                                 creport.scanner_error, *creport.warnings]):
+        print(f"[containers] warning: {message}")
+    count = 0
+    for result in creport.images:
+        if result.status != ImageStatus.SCANNED:
+            reason = result.reason or result.status
+            if result.advice:
+                reason += f" ({result.advice})"
+            print(f"[image-unscanned] {result.target.reference}  {result.status}  {reason}")
+            continue
+        findings = visible_findings(result, options, options.min_severity)
+        findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 4), f.package, f.vuln_id))
+        for finding in findings:
+            count += 1
+            shadow = "  shadowed" if finding.shadowed else ""
+            print(f"[image] {result.target.reference}  {finding.package} "
+                  f"{finding.installed_version}  {finding.vuln_id}  {finding.severity}  "
+                  f"fixed: {finding.fixed_version or 'none'}  "
+                  f"{finding.display_location or '-'}  "
+                  f"{ORIGIN_SHORT.get(finding.origin, '?')}{shadow}")
+    for item in creport.unscanned:
+        print(f"[image-unscanned] {item['reference']}  {item['role']}  {item['reason']}")
+    return count
+
+
+def _image_finding_json(finding: ImageFinding) -> dict:
+    return {
+        "vuln_id": finding.vuln_id, "aliases": finding.aliases,
+        "severity": finding.severity, "cvss_score": finding.cvss_score,
+        "package": finding.package, "package_type": finding.package_type,
+        "purl": finding.purl, "installed_version": finding.installed_version,
+        "fixed_version": finding.fixed_version, "fix_state": finding.fix_state,
+        "locations": finding.locations, "layer": finding.layer,
+        "origin": finding.origin, "from_base_image": finding.from_base_image,
+        "shadowed": finding.shadowed,
+        "also_in_manifest_scan": finding.also_in_manifest_scan,
+        "summary": finding.summary, "published": finding.published,
+    }
+
+
+def container_json(creport: ContainerReport, options: ContainerOptions) -> dict:
+    images = []
+    advisories: dict = {}
+    threshold = SEVERITY_ORDER.get(options.min_severity.upper(), 4)
+    for result in creport.images:
+        target = result.target
+        visible = visible_findings(result, options)
+        # JSON always carries shadowed findings, flagged, after the filters.
+        listed = [f for f in result.findings
+                  if SEVERITY_ORDER.get(f.severity, 4) <= threshold
+                  and (f.fixable or not options.fixable_only)]
+        for finding in visible:
+            if SEVERITY_ORDER.get(finding.severity, 4) <= threshold:
+                images_for = advisories.setdefault(finding.vuln_id, [])
+                if target.reference not in images_for:
+                    images_for.append(target.reference)
+        hints = {key: result.hints.get(key) for key in
+                 ("freshness", "running_container_outdated", "tag_candidates", "eol")}
+        images.append({
+            "reference": target.reference, "role": target.role,
+            "origin": target.origin, "service": target.service,
+            "source_file": target.source_file, "line": target.line,
+            "profiles": list(target.profiles), "built_from": target.built_from,
+            "also_named_by": target.also_named_by,
+            "image_id": result.local.id if result.local else None,
+            "repo_digest": (result.local.repo_digests[0]
+                            if result.local and result.local.repo_digests else None),
+            "created": result.local.created if result.local else None,
+            "status": result.status, "reason": result.reason, "advice": result.advice,
+            "error_kind": result.error_kind, "remote": result.remote,
+            "cached": result.cached,
+            "counts": severity_counts(visible),
+            "fixable_counts": severity_counts([f for f in visible if f.fixable]),
+            "shadowed_count": sum(1 for f in result.findings if f.shadowed),
+            "findings": [_image_finding_json(f) for f in listed],
+            "hints": hints,
+        })
+    scanner = None
+    if creport.scanner is not None:
+        scanner = {"id": creport.scanner.id, "version": creport.scanner.version,
+                   "database_updated": creport.scanner.database_updated,
+                   "data_note": SCANNERS_BY_ID[creport.scanner.id].data_note}
+    return {
+        "scanner": scanner,
+        "engine_error": creport.engine_error,
+        "scanner_error": creport.scanner_error,
+        "missing_tool": (missing_tool_json(creport.missing_tool)
+                         if creport.missing_tool else None),
+        "warnings": creport.warnings,
+        "images": images,
+        "unscanned": creport.unscanned,
+        "advisories": advisories,
+    }
+
+
+def container_vulnerable_count(creport: ContainerReport, options: ContainerOptions) -> int:
+    """Non-shadowed (unless --show-shadowed) findings at or above --min-severity."""
+    return sum(len(visible_findings(result, options, options.min_severity))
+               for result in creport.images if result.status == ImageStatus.SCANNED)
+
+
+def container_scan_incomplete(creport: ContainerReport) -> bool:
+    """For --require-container-scan: no scanner ran, or an image was not scanned."""
+    if creport.targets_found and not creport.scanner_ran:
+        return True
+    return any(result.status not in (ImageStatus.SCANNED, ImageStatus.SKIPPED)
+               for result in creport.images)
 
 
 # ---------------------------------------------------------------------------
@@ -4563,6 +7269,11 @@ Examples:
   checkdeps --no-native              never run build tooling; parse statically
   checkdeps -r                       recurse into subdirectories
   checkdeps --clear-cache            delete the local cache and exit
+  checkdeps --containers             also scan the project's container images
+  checkdeps --containers-only --min-severity HIGH --fixable-only
+                                     only images, only what can be fixed today
+  checkdeps --image nginx:1.30-alpine --scanner trivy
+                                     scan one image with Trivy
 
 Each ecosystem is resolved by its own tooling where that is possible: Maven or
 Gradle (wrapper first) for Java, the npm/Yarn lockfile or pnpm for JavaScript,
@@ -4571,6 +7282,11 @@ for Go.  Only read-only dependency-inspection commands are ever run -- never a
 build, test, install or package step -- and --no-native turns execution off.
 When a tool is missing, checkdeps explains how to install it on this platform
 and continues with static manifest analysis.
+
+Container scanning is opt-in.  Images are found in Compose files and
+Dockerfiles and scanned with Trivy, Grype or Docker Scout, whichever is
+installed (in that order).  Nothing is built, run or pushed, and nothing is
+pulled unless --pull-images is given.
         """,
     )
     parser.add_argument(
@@ -4680,6 +7396,64 @@ and continues with static manifest analysis.
         help=f"Delete the local vulnerability cache ({CACHE_FILE}) and exit",
     )
 
+    containers = parser.add_argument_group(
+        "container images",
+        "Discover the images a project builds and runs (Compose files and "
+        "Dockerfiles) and scan them with an installed container scanner.")
+    containers.add_argument(
+        "--containers", action="store_true",
+        help="In addition to manifests, discover and scan container images")
+    containers.add_argument(
+        "--containers-only", action="store_true",
+        help="Scan container images only; skip manifest resolution")
+    containers.add_argument(
+        "--image", action="append", metavar="REF", default=[],
+        help="Scan this image reference; repeatable; implies --containers-only "
+             "unless --containers is also given")
+    containers.add_argument(
+        "--compose-file", action="append", metavar="FILE", default=[],
+        help="Use this Compose file instead of discovering them; repeatable "
+             "(combined in order, like docker compose -f)")
+    containers.add_argument(
+        "--compose-profile", action="append", metavar="NAME", default=[],
+        help="Activate this Compose profile; repeatable; '*' for all (default: *)")
+    containers.add_argument(
+        "--scanner", choices=list(SCANNER_NAMES), default="auto",
+        help="Container scanner: auto (Trivy, then Grype, then Docker Scout), "
+             "scout, trivy or grype")
+    containers.add_argument(
+        "--include-build-stages", action="store_true",
+        help="Also scan the base images of builder stages")
+    containers.add_argument(
+        "--fixable-only", action="store_true",
+        help="Report only image findings for which a fixed version is named")
+    containers.add_argument(
+        "--show-shadowed", action="store_true",
+        help="Also report findings in files overwritten by a later layer")
+    containers.add_argument(
+        "--check-freshness", action="store_true",
+        help="Report newer published images and containers running an "
+             "outdated image")
+    containers.add_argument(
+        "--suggest-tags", nargs="?", const="minor", choices=["minor", "major"],
+        help="Look for newer tags in the same track and scan them for "
+             "comparison; '=major' also scans higher major versions (slow)")
+    containers.add_argument(
+        "--check-eol", action="store_true",
+        help="Report base images whose product line has reached end of life")
+    containers.add_argument(
+        "--pull-images", action="store_true",
+        help="Allow 'docker pull' of images not present locally (the only "
+             "write operation, and opt-in)")
+    containers.add_argument(
+        "--image-timeout", type=int, default=DEFAULT_IMAGE_TIMEOUT,
+        metavar="SECONDS",
+        help=f"Time budget for scanning one image (default: {DEFAULT_IMAGE_TIMEOUT})")
+    containers.add_argument(
+        "--require-container-scan", action="store_true",
+        help="Exit with code 1 when container scanning was requested but no "
+             "scanner could run, or an image could not be scanned")
+
     args = parser.parse_args()
 
     if args.clear_cache:
@@ -4687,6 +7461,10 @@ and continues with static manifest analysis.
         sys.exit(0)
 
     scan_paths = [Path(p) for p in (args.paths or ["."])]
+
+    containers_requested = bool(args.containers or args.containers_only or args.image)
+    containers_only = bool(args.containers_only or (args.image and not args.containers))
+    rerun_paths = " ".join(str(p) for p in scan_paths)
 
     quiet = args.format == "json"
     if not quiet:
@@ -4699,7 +7477,8 @@ and continues with static manifest analysis.
                    else ", no supported package manager detected")
                 + "[/dim]"
             )
-        console.print("[dim]Parsing dependency files...[/dim]")
+        if not containers_only:
+            console.print("[dim]Parsing dependency files...[/dim]")
 
     options = ScanOptions(
         environment=build_environment(args),
@@ -4711,16 +7490,18 @@ and continues with static manifest analysis.
         offline=args.offline,
         require_native=args.require_native,
         resolver_timeout=args.resolver_timeout,
-        rerun_hint="checkdeps " + ("-r " if args.recurse else "")
-                   + " ".join(str(p) for p in scan_paths),
+        rerun_hint="checkdeps " + ("-r " if args.recurse else "") + rerun_paths,
     )
 
-    report = discover_and_parse(
-        scan_paths, skip_dev=args.skip_dev, options=options, quiet=quiet,
-        recurse=args.recurse,
-    )
+    if containers_only:
+        report = ParseReport()
+    else:
+        report = discover_and_parse(
+            scan_paths, skip_dev=args.skip_dev, options=options, quiet=quiet,
+            recurse=args.recurse,
+        )
 
-    if not report.dependencies:
+    if not report.dependencies and not containers_requested:
         if args.format == "list":
             print_list_output(report, {}, min_severity=args.min_severity)
         elif quiet:
@@ -4730,26 +7511,80 @@ and continues with static manifest analysis.
             _print_issues(report)
         sys.exit(1 if (args.fail_on_unresolved and report.errors) else 0)
 
-    if args.verbose and not quiet:
-        print_resolved_dependencies(report)
+    vuln_map: dict = {}
+    if report.dependencies:
+        if args.verbose and not quiet:
+            print_resolved_dependencies(report)
+        matchable = sum(1 for d in report.dependencies if d.resolved)
+        if not quiet:
+            console.print(
+                f"\n[dim]Querying OSV API for {matchable} resolved dependencies...[/dim]"
+            )
+        vuln_map = query_osv(report.dependencies, quiet=quiet)
 
-    matchable = sum(1 for d in report.dependencies if d.resolved)
-    if not quiet:
-        console.print(
-            f"\n[dim]Querying OSV API for {matchable} resolved dependencies...[/dim]"
+    creport = None
+    container_options = None
+    if containers_requested:
+        rerun_flag = "--containers-only" if containers_only and not args.image \
+            else "--containers"
+        container_options = ContainerOptions(
+            images=list(args.image),
+            compose_files=list(args.compose_file),
+            compose_profiles=list(args.compose_profile) or ["*"],
+            scanner=args.scanner,
+            include_build_stages=args.include_build_stages,
+            fixable_only=args.fixable_only,
+            show_shadowed=args.show_shadowed,
+            check_freshness=args.check_freshness,
+            suggest_tags=args.suggest_tags,
+            check_eol=args.check_eol,
+            pull_images=args.pull_images,
+            image_timeout=args.image_timeout,
+            offline=args.offline,
+            verbose=args.verbose,
+            recurse=args.recurse,
+            # Explicit images alone mean "scan these", not "discover too".
+            discover=not (args.image and not args.containers and not args.containers_only),
+            min_severity=args.min_severity,
+            rerun_hint=("checkdeps " + rerun_flag + " " + ("-r " if args.recurse else "")
+                        + rerun_paths) if not args.image
+                       else "checkdeps " + " ".join(f"--image {i}" for i in args.image),
         )
+        if not quiet:
+            console.print("\n[dim]Scanning container images...[/dim]")
+        creport = scan_containers(scan_paths, container_options, report, quiet=quiet)
 
-    vuln_map = query_osv(report.dependencies, quiet=quiet)
-
+    count = 0
     if args.format == "list":
-        count = print_list_output(report, vuln_map, min_severity=args.min_severity)
+        if not containers_only:
+            count = print_list_output(report, vuln_map, min_severity=args.min_severity)
+        if creport is not None:
+            count += print_container_list(creport, container_options)
     elif quiet:
-        count = print_json_output(report, vuln_map, min_severity=args.min_severity)
+        count = print_json_output(
+            report, vuln_map, min_severity=args.min_severity,
+            containers=container_json(creport, container_options) if creport else None)
+        if creport is not None:
+            count += container_vulnerable_count(creport, container_options)
     else:
-        count = print_table_output(report, vuln_map, min_severity=args.min_severity)
+        if not containers_only:
+            if report.dependencies:
+                count = print_table_output(report, vuln_map,
+                                           min_severity=args.min_severity)
+            else:
+                console.print("[yellow]No dependencies found to scan.[/yellow]")
+                _print_issues(report)
+        if creport is not None:
+            print_container_report(creport, container_options)
+            count += container_vulnerable_count(creport, container_options)
+            if creport.missing_tool is not None and not containers_only:
+                console.print("  Dependency manifests were still scanned.")
 
     if args.require_native and any(
             issue.kind == "native_resolution_required" for issue in report.issues):
+        sys.exit(1)
+    if args.require_container_scan and creport is not None \
+            and container_scan_incomplete(creport):
         sys.exit(1)
     if args.fail_on_vuln and count > 0:
         sys.exit(1)

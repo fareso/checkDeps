@@ -1,0 +1,340 @@
+{
+ "version": "2.1.0",
+ "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
+ "runs": [
+  {
+   "tool": {
+    "driver": {
+     "fullName": "Docker Scout",
+     "informationUri": "https://docker.com/products/docker-scout",
+     "name": "docker scout",
+     "rules": [
+      {
+       "id": "CVE-2026-78663",
+       "name": "OsPackageVulnerability",
+       "shortDescription": {
+        "text": "CVE-2026-78663"
+       },
+       "helpUri": "https://scout.docker.com/v/CVE-2026-78663?s=golang&n=stdlib&t=golang&vr=%3C1.26.9",
+       "help": {
+        "text": "The HTTP/2 server can refund connection-level flow control twice for the same data: Once when a client resets a stream (refunding data for any sent-but-unread portion of the stream), and again when a request handler reads the buffered data. A malicious client can exploit this to bypass the configured connection-level flow control limit (MaxReceiveBufferPerConnection). Total buffered data is still limited by the concurrent stream limit and stream-level flow control.\n",
+        "markdown": "> The HTTP/2 server can refund connection-level flow control twice for the same data: Once when a client resets a stream (refunding data for any sent-but-unread portion of the stream), and again when a request handler reads the buffered data. A malicious client can exploit this to bypass the configured connection-level flow control limit (MaxReceiveBufferPerConnection). Total buffered data is still limited by the concurrent stream limit and stream-level flow control.\n\n|                                          |\n|Package         pkg:golang/stdlib@1.24.6  |\n|Affected range  <1.26.9                   |\n|Fixed version   1.26.9                    |\n"
+       },
+       "properties": {
+        "affected_version": "<1.26.9",
+        "cvssV3_severity": "CRITICAL",
+        "fixed_version": "1.26.9",
+        "purls": [
+         "pkg:golang/stdlib@1.24.6"
+        ],
+        "security-severity": "9.1",
+        "tags": [
+         "CRITICAL"
+        ]
+       }
+      },
+      {
+       "id": "CVE-2025-58187",
+       "name": "OsPackageVulnerability",
+       "shortDescription": {
+        "text": "CVE-2025-58187"
+       },
+       "helpUri": "https://scout.docker.com/v/CVE-2025-58187?s=golang&n=stdlib&t=golang&vr=%3C1.24.9",
+       "help": {
+        "text": "Due to the design of the name constraint checking algorithm, the processing time of some inputs scale non-linearly with respect to the size of the certificate.\n\nThis affects programs which validate arbitrary certificate chains.\n",
+        "markdown": "> Due to the design of the name constraint checking algorithm, the processing time of some inputs scale non-linearly with respect to the size of the certificate.\n\nThis affects programs which validate arbitrary certificate chains.\n\n|                                          |\n|Package         pkg:golang/stdlib@1.24.6  |\n|Affected range  <1.24.9                   |\n|Fixed version   1.24.9                    |\n"
+       },
+       "properties": {
+        "affected_version": "<1.24.9",
+        "cvssV3_severity": "HIGH",
+        "fixed_version": "1.24.9",
+        "purls": [
+         "pkg:golang/stdlib@1.24.6"
+        ],
+        "security-severity": "7.5",
+        "tags": [
+         "HIGH"
+        ]
+       }
+      },
+      {
+       "id": "CVE-2025-29480",
+       "name": "OsPackageVulnerability",
+       "shortDescription": {
+        "text": "CVE-2025-29480"
+       },
+       "helpUri": "https://scout.docker.com/v/CVE-2025-29480?s=debian&n=gdal&ns=debian&t=deb&osn=debian&osv=13&vr=%3E0",
+       "help": {
+        "text": "Buffer Overflow vulnerability in gdal 3.10.2 allows a local attacker to cause a denial of service via the OGRSpatialReference::Release function. NOTE: the Supplier indicates that the report is invalid and could not be reproduced.\n\n---\n- gdal <unfixed> (bug https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1103839; unimportant)\nhttps://github.com/lmarch2/poc/blob/main/gdal/gdal.md\nhttps://github.com/OSGeo/gdal/issues/12188\ninvalid/unreproducible issue upstream, possibly will be rejected\n",
+        "markdown": "> Buffer Overflow vulnerability in gdal 3.10.2 allows a local attacker to cause a denial of service via the OGRSpatialReference::Release function. NOTE: the Supplier indicates that the report is invalid and could not be reproduced.\n\n---\n- gdal <unfixed> (bug https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1103839; unimportant)\nhttps://github.com/lmarch2/poc/blob/main/gdal/gdal.md\nhttps://github.com/OSGeo/gdal/issues/12188\ninvalid/unreproducible issue upstream, possibly will be rejected\n\n|                                                                                                              |\n|Package         pkg:deb/debian/gdal@3.13.3%2Bdfsg-2.pgdg13%2B1?os_distro=trixie&os_name=debian&os_version=13  |\n|Affected range  >0                                                                                            |\n|Fixed version   not fixed                                                                                     |\n"
+       },
+       "properties": {
+        "affected_version": ">0",
+        "cvssV3_severity": "LOW",
+        "fixed_version": "not fixed",
+        "purls": [
+         "pkg:deb/debian/gdal@3.10.3%2Bdfsg-1?os_distro=trixie&os_name=debian&os_version=13",
+         "pkg:deb/debian/gdal@3.13.3%2Bdfsg-2.pgdg13%2B1?os_distro=trixie&os_name=debian&os_version=13"
+        ],
+        "security-severity": "3.1",
+        "tags": [
+         "LOW"
+        ]
+       }
+      },
+      {
+       "id": "CVE-2026-120689",
+       "name": "OsPackageVulnerability",
+       "shortDescription": {
+        "text": "CVE-2026-120689"
+       },
+       "helpUri": "https://scout.docker.com/v/CVE-2026-120689?s=debian&n=hdf5&ns=debian&t=deb&osn=debian&osv=13&vr=%3E0",
+       "help": {
+        "text": "HDF5 through 2.2.0 contains an uncontrolled recursion vulnerability in H5B__iterate_helper() in src/H5B.c. When iterating a version 1 B-tree, the function does not verify that a child node’s level matches the expected level. That check is performed only in H5B__cache_deserialize() when a node is first loaded into the metadata cache. A crafted HDF5 file whose B-tree child pointer refers back to a node already in the cache, such as a node that points to itself, bypasses the check and causes unbounded recursion, leading to stack exhaustion and a crash. This can be triggered by calling H5Gget_info() or H5Gget_num_objs() on a group in the crafted file, which reaches H5B_iterate() through H5G__obj_info() and H5G__stab_count(). An attacker who can get a user or application to open a malicious file can cause a denial of service.\n\n---\n- hdf5 <unfixed> (unimportant)\nhttps://github.com/HDFGroup/hdf5/issues/6403\nHDF not covered by security support, see https://bugs.debian.org/1117722\n",
+        "markdown": "> HDF5 through 2.2.0 contains an uncontrolled recursion vulnerability in H5B__iterate_helper() in src/H5B.c. When iterating a version 1 B-tree, the function does not verify that a child node’s level matches the expected level. That check is performed only in H5B__cache_deserialize() when a node is first loaded into the metadata cache. A crafted HDF5 file whose B-tree child pointer refers back to a node already in the cache, such as a node that points to itself, bypasses the check and causes unbounded recursion, leading to stack exhaustion and a crash. This can be triggered by calling H5Gget_info() or H5Gget_num_objs() on a group in the crafted file, which reaches H5B_iterate() through H5G__obj_info() and H5G__stab_count(). An attacker who can get a user or application to open a malicious file can cause a denial of service.\n\n---\n- hdf5 <unfixed> (unimportant)\nhttps://github.com/HDFGroup/hdf5/issues/6403\nHDF not covered by security support, see https://bugs.debian.org/1117722\n\n|                                                                                                     |\n|Package         pkg:deb/debian/hdf5@1.14.5%2Brepack-3?os_distro=trixie&os_name=debian&os_version=13  |\n|Affected range  >0                                                                                   |\n|Fixed version   not fixed                                                                            |\n"
+       },
+       "properties": {
+        "affected_version": ">0",
+        "cvssV3_severity": "LOW",
+        "fixed_version": "not fixed",
+        "purls": [
+         "pkg:deb/debian/hdf5@1.14.5%2Brepack-3?os_distro=trixie&os_name=debian&os_version=13"
+        ],
+        "security-severity": "3.1",
+        "tags": [
+         "LOW"
+        ]
+       }
+      },
+      {
+       "id": "CVE-2026-141999",
+       "name": "OsPackageVulnerability",
+       "shortDescription": {
+        "text": "CVE-2026-141999"
+       },
+       "helpUri": "https://scout.docker.com/v/CVE-2026-141999?s=debian&n=libtirpc&ns=debian&t=deb&osn=debian&osv=13&vr=%3E0",
+       "help": {
+        "text": "- libtirpc <unfixed> (bug https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1156624)\nhttps://bugzilla.redhat.com/show_bug.cgi?id=2588536\n",
+        "markdown": "> - libtirpc <unfixed> (bug https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1156624)\nhttps://bugzilla.redhat.com/show_bug.cgi?id=2588536\n\n|                                                                                                    |\n|Package         pkg:deb/debian/libtirpc@1.3.6%2Bds-1?os_distro=trixie&os_name=debian&os_version=13  |\n|Affected range  >0                                                                                  |\n|Fixed version   not fixed                                                                           |\n"
+       },
+       "properties": {
+        "affected_version": ">0",
+        "cvssV3_severity": "UNSPECIFIED",
+        "fixed_version": "not fixed",
+        "purls": [
+         "pkg:deb/debian/libtirpc@1.3.6%2Bds-1?os_distro=trixie&os_name=debian&os_version=13"
+        ],
+        "security-severity": "3.1",
+        "tags": [
+         "UNSPECIFIED"
+        ]
+       }
+      }
+     ],
+     "version": "1.28.0"
+    }
+   },
+   "results": [
+    {
+     "ruleId": "CVE-2026-141999",
+     "ruleIndex": 4,
+     "kind": "fail",
+     "level": "none",
+     "message": {
+      "text": "Vulnerability   :CVE-2026-141999                                                                     \nSeverity        :UNSPECIFIED                                                                         \nPackage         :pkg:deb/debian/libtirpc@1.3.6%2Bds-1?os_distro=trixie&os_name=debian&os_version=13  \nAffected range  :>0                                                                                  \nFixed version   :not fixed                                                                           \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/share/doc/libtirpc-common/copyright"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/share/doc/libtirpc3t64/copyright"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/var/lib/dpkg/info/libtirpc-common.conffiles"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/var/lib/dpkg/info/libtirpc-common.list"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/var/lib/dpkg/info/libtirpc-common.md5sums"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/var/lib/dpkg/status"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/etc/netconfig"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "ruleId": "CVE-2025-29480",
+     "ruleIndex": 2,
+     "kind": "fail",
+     "level": "note",
+     "message": {
+      "text": "Vulnerability    :CVE-2025-29480                                                                     \nSeverity         :LOW                                                                                \nPackage          :pkg:deb/debian/gdal@3.10.3%2Bdfsg-1?os_distro=trixie&os_name=debian&os_version=13  \nAffected range   :>0                                                                                 \nFixed version    :not fixed                                                                          \nEPSS Score       :0.002330                                                                           \nEPSS Percentile  :0.147880                                                                           \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/share/doc/libgdal36/copyright"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/var/lib/dpkg/status"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "ruleId": "CVE-2025-29480",
+     "ruleIndex": 2,
+     "kind": "fail",
+     "level": "note",
+     "message": {
+      "text": "Vulnerability    :CVE-2025-29480                                                                                \nSeverity         :LOW                                                                                           \nPackage          :pkg:deb/debian/gdal@3.13.3%2Bdfsg-2.pgdg13%2B1?os_distro=trixie&os_name=debian&os_version=13  \nAffected range   :>0                                                                                            \nFixed version    :not fixed                                                                                     \nEPSS Score       :0.002330                                                                                      \nEPSS Percentile  :0.147880                                                                                      \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/share/doc/gdal-data/copyright"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/share/doc/gdal-plugins/copyright"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/var/lib/dpkg/info/gdal-data.list"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/var/lib/dpkg/info/gdal-data.md5sums"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/var/lib/dpkg/status"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "ruleId": "CVE-2026-120689",
+     "ruleIndex": 3,
+     "kind": "fail",
+     "level": "note",
+     "message": {
+      "text": "Vulnerability    :CVE-2026-120689                                                                      \nSeverity         :LOW                                                                                  \nPackage          :pkg:deb/debian/hdf5@1.14.5%2Brepack-3?os_distro=trixie&os_name=debian&os_version=13  \nAffected range   :>0                                                                                   \nFixed version    :not fixed                                                                            \nEPSS Score       :0.001760                                                                             \nEPSS Percentile  :0.070940                                                                             \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/share/doc/libhdf5-310/copyright"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/share/doc/libhdf5-hl-310/copyright"
+        }
+       }
+      },
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/var/lib/dpkg/status"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "ruleId": "CVE-2025-58187",
+     "ruleIndex": 1,
+     "kind": "fail",
+     "level": "error",
+     "message": {
+      "text": "Vulnerability    :CVE-2025-58187            \nSeverity         :HIGH                      \nPackage          :pkg:golang/stdlib@1.24.6  \nAffected range   :<1.24.9                   \nFixed version    :1.24.9                    \nEPSS Score       :0.004260                  \nEPSS Percentile  :0.386460                  \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/local/bin/gosu"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "ruleId": "CVE-2026-78663",
+     "ruleIndex": 0,
+     "kind": "fail",
+     "level": "error",
+     "message": {
+      "text": "Vulnerability    :CVE-2026-78663            \nSeverity         :CRITICAL                  \nPackage          :pkg:golang/stdlib@1.24.6  \nAffected range   :<1.26.9                   \nFixed version    :1.26.9                    \nEPSS Score       :0.008270                  \nEPSS Percentile  :0.594110                  \n"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/usr/local/bin/gosu"
+        }
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
